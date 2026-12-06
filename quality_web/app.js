@@ -42,10 +42,22 @@ function render(data) {
     text("rules-version", " 规则版本 " + data.rulesVersion);
     const grid = byId("scenes");
     grid.replaceChildren();
+    const groups = new Map();
     for (const scene of data.scenes) {
+        if (!groups.has(scene.category)) {
+            const section = document.createElement("section");
+            section.className = "scene-group";
+            const title = document.createElement("h3");
+            title.textContent = scene.category;
+            const cards = document.createElement("div");
+            cards.className = "scene-grid";
+            section.append(title, cards);
+            grid.append(section);
+            groups.set(scene.category, cards);
+        }
         const article = document.createElement("article");
         article.className = "scene";
-        const heading = document.createElement("h3");
+        const heading = document.createElement("h4");
         heading.textContent = scene.name;
         const list = document.createElement("ul");
         for (const reason of scene.reasons) {
@@ -66,7 +78,8 @@ function render(data) {
             grade.append(mark);
         }
         grade.append(tag(scene.status, scene.tone));
-        article.append(heading, grade, list);
+        if (scene.name !== scene.category) article.append(heading);
+        article.append(grade, list);
         if (scene.policyUrl) {
             const policy = document.createElement("a");
             policy.href = scene.policyUrl;
@@ -75,7 +88,7 @@ function render(data) {
             policy.textContent = "查看地区判断来源";
             article.append(policy);
         }
-        grid.append(article);
+        groups.get(scene.category).append(article);
     }
     byId("report").hidden = false;
 }

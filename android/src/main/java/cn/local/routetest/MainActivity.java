@@ -32,6 +32,8 @@ import org.json.JSONObject;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -55,14 +57,24 @@ public final class MainActivity extends Activity {
     private final Map<String, Row> rows = new LinkedHashMap<>();
     private NetworkProbe network;
     // 查询运行在独立线程，不占用网站探测的工作线程。
-    private final ExecutorService qualityWorker = Executors.newSingleThreadExecutor();
+    private final ExecutorService qualityWorker = Executors.newFixedThreadPool(2);
+    // 这两个集合只在主线程使用。同一轮里共享相同出口的摘要，避免按站点重复查询。
+    private final Map<String, JSONObject> qualityByIp = new LinkedHashMap<>();
+    private final Set<String> pendingQuality = new HashSet<>();
+    private int scanGeneration;
+    // 只有站点和路由对照阶段都结束，且出口质量任务清空时，才能完成本轮。
+    private boolean routesFinished;
+    private JSONObject routeReferences = new JSONObject();
     private NetworkProbe.NetworkInfo info;
     private TextView status;
     private TextView summary;
     private ScrollView page;
     private Button scan;
+    private TextView scanComplete;
     private Spinner filter;
     private LinearLayout list;
+    private LinearLayout columnHeader;
+    private TextView headerAddress;
     private int completed;
     private int total;
 
@@ -126,6 +138,10 @@ public final class MainActivity extends Activity {
         filter.setAdapter(adapter);
         filter.setContentDescription("网站分类");
         controls.addView(filter, new LinearLayout.LayoutParams(0, dp(48), 1));
+        scanComplete = text("检测完成", 12, TEAL);
+        scanComplete.setPadding(dp(3), 0, dp(3), 0);
+        scanComplete.setVisibility(View.GONE);
+        controls.addView(scanComplete);
         scan = new Button(this);
         scan.setText("开始检测");
         scan.setAllCaps(false);
@@ -134,7 +150,7 @@ public final class MainActivity extends Activity {
 
         status = text("选择分类后开始检测。", 13, MUTED);
         root.addView(status);
-        TextView legend = text("● 绿：正常　● 黄：较慢或受限　● 红：异常\n点网站查看完整 IP、归属地和 DNS。", 12, MUTED);
+        TextView legend = text("● 绿：正常　● 黄：较慢或受限　● 红：异常\n人机比按人／机显示，≈ 表示同代理出口对照，耗时为毫秒。", 12, MUTED);
         var colorized = new android.text.SpannableString(legend.getText());
         int[] dotColors = {0xff168346, 0xffba7900, 0xffc52f38};
         int from = 0;
@@ -147,12 +163,33 @@ public final class MainActivity extends Activity {
         legend.setPadding(0, dp(3), 0, dp(7));
         root.addView(legend);
 
+        columnHeader = new LinearLayout(this);
+        columnHeader.setId(R.id.site_columns);
+        columnHeader.setGravity(Gravity.CENTER_VERTICAL);
+        columnHeader.setPadding(dp(28), dp(4), dp(10), dp(4));
+        columnHeader.setBackgroundColor(0xffd8e6ed);
+        addColumn(columnHeader, "服务", 1, NAVY, Gravity.START);
+        headerAddress = addColumn(columnHeader, "出口 IP", .82f, NAVY, Gravity.START);
+        addColumn(columnHeader, "人机比", .92f, NAVY, Gravity.CENTER);
+        addColumn(columnHeader, "纯净度", .48f, NAVY, Gravity.CENTER);
+        addColumn(columnHeader, "耗时", .49f, NAVY, Gravity.END);
+        for (int index = 0; index < columnHeader.getChildCount(); index++) {
+            TextView columnTitle = (TextView) columnHeader.getChildAt(index);
+            columnTitle.setTextSize(9);
+            columnTitle.setSingleLine(false);
+            columnTitle.setMaxLines(2);
+            columnTitle.setEllipsize(null);
+        }
+        columnHeader.addView(new View(this), new LinearLayout.LayoutParams(dp(12), 1));
+        root.addView(columnHeader, new LinearLayout.LayoutParams(-1, -2));
+
         list = new LinearLayout(this);
         list.setOrientation(LinearLayout.VERTICAL);
         root.addView(list, new LinearLayout.LayoutParams(-1, -2));
         // 窗口旋转或尺寸变化后更新列表中可显示的字段，不丢失正在进行的检测。
         page.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
             if (right - left != oldRight - oldLeft) {
+                headerAddress.setVisibility(showIpColumn() ? View.VISIBLE : View.GONE);
                 rows.values().forEach(Row::adaptAddress);
             }
         });
@@ -200,7 +237,7 @@ public final class MainActivity extends Activity {
             group = site.group();
             Row row = new Row(site);
             rows.put(site.host(), row);
-            row.update(results.get(site.host()));
+            row.update(rowResult(site.host()));
         }
     }
 
@@ -209,8 +246,15 @@ public final class MainActivity extends Activity {
         info = NetworkProbe.networkInfo(this);
         List<NetworkProbe.Target> targets = selectedSites();
         results.clear();
+        routeReferences = new JSONObject();
+        qualityByIp.clear();
+        pendingQuality.clear();
+        routesFinished = false;
+        scanGeneration++;
         completed = 0;
         total = targets.size();
+        scanComplete.setVisibility(View.GONE);
+        scan.setText("检测中");
         scan.setEnabled(false);
         filter.setEnabled(false);
         status.setText("正在检测 0／" + total);
@@ -223,16 +267,82 @@ public final class MainActivity extends Activity {
                 results.put(site.host(), result);
                 Row row = rows.get(site.host());
                 if (row != null) row.update(result);
+                loadRowQuality(result);
                 if (++completed == total) {
-                    status.setText("已检测 " + total + " 个网站。");
-                    scan.setEnabled(true);
-                    filter.setEnabled(true);
-                    updateSummary();
+                    finishScan(targets);
                 } else {
                     status.setText("正在检测 " + completed + "／" + total);
                 }
             });
         });
+    }
+
+    /** 缺少回显时请求本机 ADB 桥。直接回显始终拥有优先级。 */
+    private void finishScan(List<NetworkProbe.Target> targets) {
+        ArrayList<String> missing = new ArrayList<>();
+        for (var target : targets) {
+            var result = results.get(target.host());
+            if (result != null && result.millis() >= 0 && result.ip().isEmpty()) missing.add(target.host());
+        }
+        var manager = (android.net.ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+        var proxy = manager == null ? null : manager.getDefaultProxy();
+        if (missing.isEmpty() || proxy == null || proxy.getHost() == null || proxy.getPort() <= 0) {
+            finishRoutes();
+            return;
+        }
+        status.setText("网站请求完成，正在补充同代理出口对照…");
+        String proxyAddress = proxy.getHost() + ":" + proxy.getPort();
+        int generation = scanGeneration;
+        workers.execute(() -> {
+            JSONObject references = new JSONObject();
+            try {
+                var core = Python.getInstance().getModule("android_core");
+                references = new JSONObject(core.callAttr("route_references", String.join(",", missing), proxyAddress).toString());
+            } catch (Exception ignored) {
+                // 没连接 Windows 对照服务时，仍显示安卓本轮的实测结果。
+            }
+            JSONObject completedReferences = references;
+            runOnUiThread(() -> {
+                if (isDestroyed() || generation != scanGeneration) return;
+                routeReferences = completedReferences;
+                for (String host : missing) {
+                    NetworkProbe.Result result = rowResult(host);
+                    if (rows.containsKey(host)) rows.get(host).update(result);
+                    loadRowQuality(result);
+                }
+                finishRoutes();
+            });
+        });
+    }
+
+    /** 对照结束后等待所有已排队的出口 IP 质量查询。 */
+    private void finishRoutes() {
+        routesFinished = true;
+        updateSummary();
+        if (!pendingQuality.isEmpty()) status.setText("正在查询出口 IP 的人机比与纯净度…");
+        completeScanIfReady();
+    }
+
+    /** 两个后台阶段全部结算后，在主线程一次性更新按钮和状态。 */
+    private void completeScanIfReady() {
+        if (!routesFinished || !pendingQuality.isEmpty()) return;
+        routesFinished = false;
+        int count = routeReferences.length();
+        status.setText("已检测 " + total + " 个网站。" +
+                (count > 0 ? "同代理对照 " + count + " 项。" : ""));
+        scan.setText("开始检测");
+        scanComplete.setVisibility(View.VISIBLE);
+        scan.setEnabled(true);
+        filter.setEnabled(true);
+    }
+
+    /** 生成供列表使用的对照行，原始 Android 结果继续保存用于回显汇总。 */
+    private NetworkProbe.Result rowResult(String host) {
+        var result = results.get(host);
+        JSONObject reference = routeReferences.optJSONObject(host);
+        if (result == null || reference == null || !result.ip().isEmpty()) return result;
+        return new NetworkProbe.Result(result.status(), result.millis(), result.quality(),
+                reference.optString("ip"), reference.optString("location"), reference.optString("country"));
     }
 
     /** 汇总本轮回显出口，同一个公网 IP 只列一次。 */
@@ -280,6 +390,32 @@ public final class MainActivity extends Activity {
                 .setPositiveButton("关闭", null).show();
     }
 
+    /** 后台按唯一出口加载列表指标，旧一轮回包不覆盖新一轮列表。 */
+    private void loadRowQuality(NetworkProbe.Result result) {
+        String ip = result.ip();
+        if (ip.isEmpty() || qualityByIp.containsKey(ip) || !pendingQuality.add(ip)) return;
+        int generation = scanGeneration;
+        qualityWorker.execute(() -> {
+            JSONObject report = new JSONObject();
+            try {
+                var core = Python.getInstance().getModule("android_core");
+                report = new JSONObject(core.callAttr("quality_lookup", ip, result.country(), "").toString());
+            } catch (Exception ignored) {
+                // 允许列表继续使用，用户可在质量详情里重新查询。
+            }
+            JSONObject completedReport = report;
+            runOnUiThread(() -> {
+                if (isDestroyed() || generation != scanGeneration) return;
+                pendingQuality.remove(ip);
+                qualityByIp.put(ip, completedReport);
+                for (Row row : rows.values()) {
+                    if (row.shownIp.equals(ip)) row.adaptAddress();
+                }
+                completeScanIfReady();
+            });
+        });
+    }
+
     /** 打开可滚动的原生详情。目标市场由用户输入，仅影响 TikTok 和 Meta。 */
     private void showIpQuality(String ip, String country) {
         LinearLayout content = new LinearLayout(this);
@@ -309,6 +445,15 @@ public final class MainActivity extends Activity {
             if (!target.isEmpty() && !target.matches("[A-Z]{2}")) {
                 market.setError("请输入两位地区代码");
                 return;
+            }
+            JSONObject cached = target.isEmpty() ? qualityByIp.get(ip) : null;
+            if (cached != null && cached.optBoolean("available") && cached.optJSONObject("traffic") != null) {
+                try {
+                    detail.setText(formatQuality(cached));
+                    return;
+                } catch (org.json.JSONException ignored) {
+                    // 缓存结构异常时，重新从数据源查询。
+                }
             }
             refresh.setEnabled(false);
             detail.setText("正在查询人机流量和场景评分…");
@@ -351,9 +496,13 @@ public final class MainActivity extends Activity {
         else text.append(data.optString("score")).append("/100 ").append(data.optString("risk")).append(" · IPNET");
         JSONArray scenes = data.getJSONArray("scenes");
         text.append("\n\n场景评估");
+        String previousCategory = "";
         for (int i = 0; i < scenes.length(); i++) {
             JSONObject scene = scenes.getJSONObject(i);
-            text.append("\n").append(scene.getString("name")).append("  ");
+            String category = scene.getString("category");
+            if (category.equals("AI 应用") && !category.equals(previousCategory)) text.append("\nAI 应用");
+            previousCategory = category;
+            text.append(category.equals("AI 应用") ? "\n  " : "\n").append(scene.getString("name")).append("  ");
             if (!scene.isNull("score")) text.append(scene.getInt("score")).append("/10  ");
             text.append(scene.getString("status"));
         }
@@ -367,6 +516,21 @@ public final class MainActivity extends Activity {
         return text.toString();
     }
 
+    /** 同一屏宽下整张表统一展示或收起 IP 列。 */
+    private boolean showIpColumn() {
+        int width = page.getWidth() > 0 ? page.getWidth() : dp(getResources().getConfiguration().screenWidthDp);
+        return width >= dp(Math.round(332 * getResources().getConfiguration().fontScale));
+    }
+
+    /** 表头与站点行使用相同权重，空值也保留列宽。 */
+    private TextView addColumn(LinearLayout parent, String value, float weight, int color, int gravity) {
+        TextView cell = singleLine(value, 11, color);
+        cell.setGravity(gravity);
+        cell.setPadding(dp(2), 0, dp(2), 0);
+        parent.addView(cell, new LinearLayout.LayoutParams(0, -2, weight));
+        return cell;
+    }
+
     /** 站点卡片。用户手动展开时显示 DNS 配置及证据说明。 */
     private final class Row {
         private final NetworkProbe.Target site;
@@ -374,6 +538,8 @@ public final class MainActivity extends Activity {
         private final LinearLayout line;
         private final TextView heading;
         private final TextView address;
+        private final TextView metrics;
+        private final TextView purity;
         private final TextView timing;
         private final TextView details;
         private final Button quality;
@@ -402,21 +568,23 @@ public final class MainActivity extends Activity {
             var dotParams = new LinearLayout.LayoutParams(dp(9), dp(9));
             dotParams.rightMargin = dp(9);
             line.addView(dot, dotParams);
-            heading = singleLine("", 14, NAVY);
+            heading = addColumn(line, "", 1, NAVY, Gravity.START);
+            heading.setTextSize(13);
             heading.setId(R.id.site_name);
-            line.addView(heading, new LinearLayout.LayoutParams(0, -2, 1));
-            address = singleLine("", 12, MUTED);
+            // 截断长名称的中段，保留末尾的地区旗帜。
+            heading.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+            address = addColumn(line, "", .82f, MUTED, Gravity.START);
             address.setId(R.id.site_address);
-            address.setMaxWidth(dp(112));
-            address.setPadding(dp(4), 0, dp(4), 0);
-            line.addView(address);
-            timing = singleLine("", 12, MUTED);
+            metrics = addColumn(line, "", .92f, TEAL, Gravity.CENTER);
+            metrics.setId(R.id.site_metrics);
+            purity = addColumn(line, "", .48f, TEAL, Gravity.CENTER);
+            purity.setId(R.id.site_purity);
+            timing = addColumn(line, "", .49f, MUTED, Gravity.END);
             timing.setId(R.id.site_timing);
-            timing.setPadding(dp(4), 0, dp(6), 0);
-            line.addView(timing);
-            TextView open = singleLine("⌄", 16, TEAL);
+            TextView open = singleLine("⌄", 14, TEAL);
+            open.setGravity(Gravity.END);
             open.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-            line.addView(open);
+            line.addView(open, new LinearLayout.LayoutParams(dp(12), -2));
             details = text("", 13, MUTED);
             details.setId(R.id.site_details);
             details.setTextIsSelectable(true);
@@ -451,35 +619,68 @@ public final class MainActivity extends Activity {
             bg.setColor(color);
             dot.setBackground(bg);
             String shortStatus = result == null ? "待检测" : result.millis() >= 0
-                    ? result.millis() + " 毫秒" : result.status().contains("超时") ? "超时" : "失败";
+                    ? Long.toString(result.millis()) : result.status().contains("超时") ? "超时" : "失败";
             shownIp = result == null ? "" : result.ip();
             shownCountry = result == null ? "" : result.country();
             quality.setVisibility(!shownIp.isEmpty() && details.getVisibility() == View.VISIBLE ? View.VISIBLE : View.GONE);
-            SpannableStringBuilder title = new SpannableStringBuilder();
-            if (result != null) appendFlag(title, result.country());
-            heading.setText(title.append(site.name()));
+            SpannableStringBuilder title = new SpannableStringBuilder(site.name());
+            if (!shownCountry.isEmpty()) {
+                title.append(" ");
+                appendFlag(title, shownCountry);
+            }
+            heading.setText(title);
             timing.setText(shortStatus);
             adaptAddress();
-            String egress = result == null ? "待检测" : shownIp.isEmpty() ? "本轮无站点回显" : shownIp;
-            SpannableStringBuilder expanded = new SpannableStringBuilder(site.host() + "\n出口 IP  " + egress);
+            String egress = result == null ? "待检测" : shownIp.isEmpty()
+                    ? "当前站点响应中没有公网出口 IP" : shownIp;
+            SpannableStringBuilder expanded = new SpannableStringBuilder(site.name() + "\n" + site.host() + "\n出口 IP  " + egress);
             if (result != null && !result.location().isEmpty()) {
                 expanded.append("\n归属地  ");
                 appendFlag(expanded, result.country());
                 expanded.append(result.location());
+            }
+            if (result != null && shownIp.isEmpty()) {
+                expanded.append("\n人机比和纯净度需要已确认的公网出口 IP。");
+            }
+            JSONObject reference = routeReferences.optJSONObject(site.host());
+            if (reference != null && !shownIp.isEmpty()) {
+                expanded.append("\n出口来源  Windows ").append(reference.optString("source"))
+                        .append("（同一 Mihomo 代理入口）");
+                var alternatives = reference.optJSONArray("candidates");
+                if (alternatives != null && alternatives.length() > 1) {
+                    expanded.append("\n同路由候选");
+                    for (int i = 0; i < alternatives.length(); i++) expanded.append("\n").append(alternatives.optString(i));
+                }
             }
             details.setText(expanded.append((result == null ? "" : "\n状态  " + result.status())
                     + "\n系统 DNS 配置  " + (info == null ? "尚未读取" : info.dns())
                     + "\n该域名的实际 DNS 上游未观测。"));
         }
 
-        /** 空间宽裕时显示 IPv4 或 IPv6 标识，完整地址始终可在详情复制。 */
+        /** 优先同一行展示人机比和纯净分，剩余空间够用时再放出口预览。 */
         void adaptAddress() {
-            int width = page.getWidth() > 0 ? page.getWidth()
-                    : dp(getResources().getConfiguration().screenWidthDp);
-            boolean hasSpace = width >= dp(380)
-                    && getResources().getConfiguration().fontScale <= 1.2f;
-            address.setText(shownIp.contains(":") ? "IPv6" : shownIp);
-            address.setVisibility(hasSpace && !shownIp.isEmpty() ? View.VISIBLE : View.GONE);
+            int width = line.getWidth() > 0 ? line.getWidth()
+                    : dp(getResources().getConfiguration().screenWidthDp - 44);
+            float fontScale = getResources().getConfiguration().fontScale;
+            boolean compact = width < dp(440) || fontScale > 1.2f;
+            JSONObject report = qualityByIp.get(shownIp);
+            JSONObject traffic = report == null ? null : report.optJSONObject("traffic");
+            JSONArray ratio = traffic == null ? null : traffic.optJSONArray("ratio");
+            String score = report == null || report.isNull("score") ? "—"
+                    : String.format(Locale.ROOT, "%.0f", report.optDouble("score"));
+            String ratios = ratio == null ? "—/—" : compact
+                    ? String.format(Locale.ROOT, "%.0f%%/%.0f%%", ratio.optDouble(0), ratio.optDouble(1))
+                    : String.format(Locale.ROOT, "%.2f%%/%.2f%%", ratio.optDouble(0), ratio.optDouble(1));
+            boolean loading = !shownIp.isEmpty() && report == null;
+            metrics.setText(loading ? "查询中" : ratio == null ? "—" : ratios);
+            metrics.setContentDescription(loading ? "正在查询人机比" : "人机比（人／机） " + ratios);
+            purity.setText(score);
+            purity.setContentDescription("IP 纯净度（满分 100） " + score);
+            String preview = shownIp.contains(":") ? "IPv6" : shownIp;
+            boolean reference = routeReferences.has(site.host());
+            address.setText(preview.isEmpty() ? "—" : reference ? "≈" + preview : preview);
+            address.setContentDescription(shownIp.isEmpty() ? "未取得站点出口 IP" : "出口 IP " + shownIp);
+            address.setVisibility(showIpColumn() ? View.VISIBLE : View.GONE);
         }
     }
 

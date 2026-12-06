@@ -139,8 +139,9 @@ class App:
         group_box = ttk.Combobox(bar, state="readonly", textvariable=self.group, values=tuple(FILTERS), width=19)
         group_box.pack(side="left")
         group_box.bind("<<ComboboxSelected>>", lambda _: self.render(reset_scroll=True))
-        self.run_button = ttk.Button(bar, text="开始检测", command=self.start, style="Accent.TButton")
+        self.run_button = ttk.Button(bar, width=10, text="开始检测", command=self.start, style="Accent.TButton")
         self.run_button.pack(side="left", padx=8)
+        self.scan_complete = ttk.Label(bar, text="检测完成", foreground="#176866")
         self.import_button = ttk.Button(bar, text="导入证据", command=self.import_evidence)
         self.import_button.pack(side="left")
         ttk.Button(bar, text="DNS 说明", command=lambda: messagebox.showinfo("DNS 说明", HELP)).pack(side="left", padx=5)
@@ -376,6 +377,8 @@ class App:
         self.evidence.clear()
         self.details.set("悬停服务名可点域名打开官网。点 IP 复制，点指标打开质量网页。")
         self.running = True
+        self.scan_complete.pack_forget()
+        self.run_button.configure(text="检测中")
         self.run_button.state(["disabled"])
         self.import_button.state(["disabled"])
         targets = self.visible()
@@ -401,6 +404,8 @@ class App:
                     self.direct_label.configure(text=f"  直连公网 IP  {direct or '本轮未确认直连出口'}",
                                                 image=icon or "")
                     self.running = False
+                    self.run_button.configure(text="开始检测")
+                    self.scan_complete.pack(side="left", padx=(0, 8), before=self.import_button)
                     self.run_button.state(["!disabled"])
                     self.import_button.state(["!disabled"])
                     self.status.set(f"已检测 {self.total} 个网站。{data.note}")
@@ -552,11 +557,17 @@ class App:
         address = outlets[0][0]
         data = self.quality_snapshot(address)
         scenes = assess_scenes(data["intelligence"] or {}, data["observed"], scan_country=data["country"],
-                               traffic=data["traffic"])
-        lines = [f"{address}　场景推荐", "满分 10 分 · 网络评估"]
+                               traffic=data["traffic"], ippure_risk=data["ippure"])
+        lines = ["场景推荐（满分 10）"]
+        previous = ""
         for item in scenes:
+            category = item["category"]
+            if category == "AI 应用" and previous != category:
+                lines.append(category)
+            previous = category
             score_text = f"{item['score']}/10" if item["score"] is not None else "—"
-            lines.append(f"{item['name']}　{score_text}　{item['status']}")
+            indent = "  " if category == "AI 应用" else ""
+            lines.append(f"{indent}{item['name']}　{score_text}　{item['status']}")
         if len(outlets) > 1:
             lines.append("显示首个出口，其他地址可从右键打开。")
         return "\n".join(lines)

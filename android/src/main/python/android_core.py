@@ -5,9 +5,11 @@ from dataclasses import asdict
 from ipaddress import ip_address
 # Python 标准库：以 JSON 在安卓界面和 Python 检测代码间传递数据。
 import json
+from urllib.parse import urlencode
+from urllib.request import ProxyHandler, build_opener
 # 项目共用模块：Windows 与 Android 使用相同的检测域名和回显方式。
 from sites import SITES, Site
-from ip_quality import ipnet_report, ipnet_score, risk_grade, traffic_for_asn
+from ip_quality import NoRedirect, ipnet_report, ipnet_score, risk_grade, traffic_for_asn
 from scenario_policy import assess_scenes
 
 
@@ -63,3 +65,22 @@ def quality_lookup(address: str, country: str, market: str) -> str:
         "risk": risk_grade(score[0], "IPNET")[0] if score else "",
         "scenes": assess_scenes(report, {}, market, country, traffic),
     }, ensure_ascii=False)
+
+
+def route_references(hosts: str, proxy: str) -> str:
+    """从 ADB 转发的回环端口获取同代理对照，只允许项目清单中的域名。"""
+    requested = set(hosts.split(","))
+    if not requested or not requested <= {site.host for site in SITES}:
+        return "{}"
+    url = "http://127.0.0.1:18764/android-routes?" + urlencode({"sites": hosts, "proxy": proxy})
+    try:
+        with build_opener(ProxyHandler({}), NoRedirect()).open(url, timeout=65) as response:
+            data = json.loads(response.read(65537))
+    except (OSError, ValueError):
+        return "{}"
+    rows = data.get("rows") if isinstance(data, dict) else None
+    if not isinstance(rows, dict):
+        return "{}"
+    return json.dumps({host: row for host, row in rows.items()
+                       if host in requested and isinstance(row, dict) and public_ip(str(row.get("ip", "")))},
+                      ensure_ascii=False)

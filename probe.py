@@ -129,7 +129,8 @@ def probe(site: Site, mode: str, manual: str = "") -> Result:
             pid, code = process.pid, process.returncode
     except OSError:
         return Result("无法启动 Windows 自带的 curl")
-    if code:
+    # curl 遇到响应超限仍会输出连接元数据。保留端口供 Mihomo 对照，丢弃正文。
+    if code and code != 63:
         return Result(ERRORS.get(code, f"传输失败（代码 {code}）"), pid=pid, proxied=bool(proxy))
     payload, _, info = output.rpartition(MARKER)
     try:
@@ -138,9 +139,11 @@ def probe(site: Site, mode: str, manual: str = "") -> Result:
         ms = round(float(elapsed) * 1000)
         local_port = int(port)
     except (ValueError, OverflowError):
-        return Result("无法读取检测结果", pid=pid, proxied=bool(proxy))
+        return Result(ERRORS.get(code, "无法读取检测结果"), pid=pid, proxied=bool(proxy))
     if not status:
         return Result("未收到网站 HTTP 响应", pid=pid, proxied=bool(proxy))
+    if code == 63:
+        return Result(ERRORS[63], ms, "", clean_ip(peer), "", pid, bool(proxy), local_port, status)
     address, region = extract_echo(site, payload, status)
     label = ("请求成功" if 200 <= status < 300 else "站点返回跳转" if 300 <= status < 400
              else "站点拒绝请求" if status in {401, 403, 405, 429} else "收到站点响应")

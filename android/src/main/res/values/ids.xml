@@ -7,4 +7,7 @@
     <item name="site_address" type="id" />
     <item name="site_timing" type="id" />
     <item name="site_details" type="id" />
+    <item name="site_metrics" type="id" />
+    <item name="site_columns" type="id" />
+    <item name="site_purity" type="id" />
 </resources>

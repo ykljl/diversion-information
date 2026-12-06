@@ -53,7 +53,7 @@ def build_report(address: str, snapshot: dict, market: str = "") -> dict:
             "score": score, "source": source, "risk": label, "tone": tone,
             "complete": report.get("data_complete") is True,
             "ratio": ratio, "ratioSource": ratio_source, "traffic": traffic,
-            "scenes": assess_scenes(report, snapshot.get("observed", {}), market, snapshot.get("country", ""), traffic),
+            "scenes": assess_scenes(report, snapshot.get("observed", {}), market, snapshot.get("country", ""), traffic, risk),
             "rulesVersion": VERSION}
 
 

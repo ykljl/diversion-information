@@ -44,7 +44,7 @@ SITES = (
     Site("Grok", "人工智能", "grok.com", TRACE, "trace"),
     Site("Perplexity", "人工智能", "www.perplexity.ai", TRACE, "trace"),
     Site("Discord 网关", "媒体社交", "gateway.discord.gg", TRACE, "trace"),
-    Site("X", "媒体社交", "x.com"),
+    Site("X", "媒体社交", "x.com", TRACE, "trace"),
     Site("Medium", "媒体社交", "medium.com", TRACE, "trace"),
     Site("Reddit", "媒体社交", "www.reddit.com"),
     Site("Instagram", "媒体社交", "www.instagram.com"),

@@ -4,13 +4,19 @@
 
 一个面向 Windows 和 Android 的中文网络分流检测工具。选好网站分类后点击「开始检测」，可对比连接状态、耗时、出口 IP、归属地和可观测的 DNS 证据。
 
+[下载正式版](https://github.com/ykljl/diversion-information/releases/latest) · [看实测案例](https://ykljl.github.io/lo-blog/notes/network-routing)
+
+![Windows 实测摘要，淘宝为出口 A，Google 搜索和 Claude 为出口 B，ChatGPT 为出口 C](assets/routing-case.png)
+
+本轮实测覆盖四个站点，出口按字母脱敏。淘宝和 Google 搜索显示路由对照，ChatGPT 和 Claude 显示站点回显。
+
 ## 下载与使用
 
 | 平台 | 安装包 | 使用方式 |
 | --- | --- | --- |
 | Windows 10／11，64 位 x64 | [下载 EXE](https://github.com/ykljl/diversion-information/releases/download/v1.1.3/Diversion-Information-Windows-x64-v1.1.3.exe) | 双击运行，无需预装 Python |
 | Android 7.0 或以上，ARM64／x86_64 | [下载 APK](https://github.com/ykljl/diversion-information/releases/download/v1.1.3/Diversion-Information-Android-v1.1.3.apk) | 传到手机，打开 APK 安装后启动 |
-| 文件完整性 | [SHA-256 校验值](https://github.com/ykljl/diversion-information/releases/latest/download/SHA256.txt) | 核对下载文件的摘要 |
+| 文件完整性 | [SHA-256 校验值](https://github.com/ykljl/diversion-information/releases/latest/download/SHA256SUMS.txt) | 核对下载文件的摘要 |
 
 两端都无需登录。安卓安装时，请按系统提示允许当前文件管理器安装此应用。Windows 版未使用 Windows 代码签名证书，由系统策略决定是否显示提示。
 

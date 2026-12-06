@@ -11,8 +11,9 @@ from threading import Timer
 from dns_evidence import read_events
 from mihomo import Monitor, Observations, dns_candidates
 from probe import Result, probe
-from route_details import Machine, REGIONS, get_machine, locate, node_echoes, node_name
+from route_details import Machine, REGIONS, get_machine, locate, node_checks, node_echoes, node_name
 from sites import SITES
+from ip_quality import ipnet_report, ipnet_score, traffic_for_asn, read_ippure
 
 DIRECT_CONTROLS = ("necaptcha.nosdn.127.net", "www.qualcomm.cn", "www.cloudflare-cn.com")
 
@@ -28,6 +29,12 @@ class ScanDetails:
     candidates: tuple = ()
     addresses: dict = field(default_factory=dict)
     locations: dict = field(default_factory=dict)
+    asns: dict = field(default_factory=dict)
+    purity: dict = field(default_factory=dict)
+    ipnet: dict = field(default_factory=dict)
+    intelligence: dict = field(default_factory=dict)
+    ratios: dict = field(default_factory=dict)
+    traffic_meta: dict = field(default_factory=dict)
     direct: tuple = ()
     note: str = ""
 
@@ -145,7 +152,34 @@ def collect(targets: tuple, mode: str, proxy: str, updates: Queue) -> None:
             details.addresses[host] = ((sample,), "独立同节点实测对照")
             egresses.setdefault(*sample)
     with ThreadPoolExecutor(max_workers=4) as pool:
-        locations = pool.map(locate, egresses)
-        details.locations = {address: location for address, location in zip(egresses, locations) if any(location)}
+        ippure = pool.submit(read_ippure, mode, proxy) if egresses else None
+        for address, (label, code, asn) in zip(egresses, pool.map(locate, egresses)):
+            if label or code:
+                details.locations[address] = (label, code)
+            if asn:
+                details.asns[address] = asn
+        observations = [ippure.result()] if ippure else []
+        confirmed = {address for address, score, _ in observations if score is not None}
+        # 针对各已观测节点测试它访问 IPPure 时实际用到的地址，
+        # 只承认与本轮确切出口地址一致的结果。
+        leaves = {node_name(chain) for chain, addresses in comparable.items()
+                  if chain != "DIRECT" and any(":" not in ip and ip not in confirmed for ip in addresses)}
+        leaves.update(name for name, (ip, _) in samples.items() if ":" not in ip and ip not in confirmed)
+        observations.extend(node_checks(monitor.config, machine.core, leaves,
+                                        lambda endpoint: read_ippure("本机代理端口", endpoint)).values())
+        for address, score, asn in observations:
+            if address in egresses and score is not None:
+                details.purity[address] = score
+            if address in egresses and asn:
+                details.asns[address] = asn
+        details.intelligence = {address: report for address, report in zip(egresses, pool.map(ipnet_report, egresses))
+                                if report}
+        details.ipnet = {address: score for address, report in details.intelligence.items()
+                         if (score := ipnet_score(report)) is not None}
+        # 只查询检测中出现的不同 ASN。每轮限制少量查询，重复项由缓存复用。
+        networks = tuple(dict.fromkeys(details.asns.values()))[:12]
+        details.traffic_meta = {asn: sample for asn, sample in zip(networks, pool.map(traffic_for_asn, networks))
+                                if sample is not None}
+        details.ratios = {asn: sample["ratio"] for asn, sample in details.traffic_meta.items()}
     details.note = "已采集 Mihomo 路由日志与逐域 DNS 对照。" if monitor.ready.is_set() else windows_note
     updates.put((None, details))

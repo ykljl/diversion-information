@@ -7,6 +7,8 @@ from ipaddress import ip_address
 import json
 # 项目共用模块：Windows 与 Android 使用相同的检测域名和回显方式。
 from sites import SITES, Site
+from ip_quality import ipnet_report, ipnet_score, risk_grade, traffic_for_asn
+from scenario_policy import assess_scenes
 
 
 def site_list() -> str:
@@ -45,3 +47,19 @@ def probe_result(host: str, echo: str, status: int, ms: int, value: str) -> str:
         "yellow" if code >= 400 or elapsed >= 1500 else "green"
     )
     return json.dumps({"address": address, "region": region, "quality": quality})
+
+
+def quality_lookup(address: str, country: str, market: str) -> str:
+    """读取指定出口的纯净度与 ASN 人机比，用桌面同款规则计算场景分。"""
+    report = ipnet_report(address)
+    score = ipnet_score(report)
+    raw = str((report.get("network") or {}).get("asn", "")).upper().removeprefix("AS")
+    asn = int(raw) if raw.isascii() and raw.isdigit() and len(raw) <= 10 else None
+    traffic = traffic_for_asn(asn) if asn else None
+    # 安卓仅使用确认的站点出口；来源和扣分依据随结果一并返回给详情页。
+    return json.dumps({
+        "available": bool(report), "asn": asn, "traffic": traffic,
+        "score": score[0] if score else None,
+        "risk": risk_grade(score[0], "IPNET")[0] if score else "",
+        "scenes": assess_scenes(report, {}, market, country, traffic),
+    }, ensure_ascii=False)

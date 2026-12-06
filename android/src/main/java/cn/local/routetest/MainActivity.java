@@ -18,6 +18,7 @@ import android.view.View;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Spinner;
@@ -26,6 +27,7 @@ import android.widget.TextView;
 import com.chaquo.python.Python;
 import com.chaquo.python.android.AndroidPlatform;
 import org.json.JSONArray;
+import org.json.JSONObject;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -52,6 +54,8 @@ public final class MainActivity extends Activity {
     private final Map<String, Bitmap> flags = new LinkedHashMap<>();
     private final Map<String, Row> rows = new LinkedHashMap<>();
     private NetworkProbe network;
+    // 查询运行在独立线程，不占用网站探测的工作线程。
+    private final ExecutorService qualityWorker = Executors.newSingleThreadExecutor();
     private NetworkProbe.NetworkInfo info;
     private TextView status;
     private TextView summary;
@@ -276,6 +280,93 @@ public final class MainActivity extends Activity {
                 .setPositiveButton("关闭", null).show();
     }
 
+    /** 打开可滚动的原生详情。目标市场由用户输入，仅影响 TikTok 和 Meta。 */
+    private void showIpQuality(String ip, String country) {
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(20), dp(8), dp(20), dp(12));
+        TextView address = text(ip, 15, NAVY);
+        address.setTextIsSelectable(true);
+        content.addView(address, new LinearLayout.LayoutParams(-1, -2));
+        EditText market = new EditText(this);
+        market.setSingleLine(true);
+        market.setHint("目标市场，如 JP（可选）");
+        market.setTextSize(15);
+        market.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(2)});
+        content.addView(market, new LinearLayout.LayoutParams(-1, -2));
+        Button refresh = new Button(this);
+        refresh.setText("查询 IP 质量");
+        content.addView(refresh, new LinearLayout.LayoutParams(-1, -2));
+        TextView detail = text("", 14, NAVY);
+        detail.setTextIsSelectable(true);
+        content.addView(detail, new LinearLayout.LayoutParams(-1, -2));
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(content, new ScrollView.LayoutParams(-1, -2));
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("IP 质量详情").setView(scroll)
+                .setPositiveButton("关闭", null).show();
+        refresh.setOnClickListener(view -> {
+            String target = market.getText().toString().trim().toUpperCase(Locale.ROOT);
+            if (!target.isEmpty() && !target.matches("[A-Z]{2}")) {
+                market.setError("请输入两位地区代码");
+                return;
+            }
+            refresh.setEnabled(false);
+            detail.setText("正在查询人机流量和场景评分…");
+            qualityWorker.execute(() -> {
+                String output;
+                try {
+                    var core = Python.getInstance().getModule("android_core");
+                    output = formatQuality(new JSONObject(core.callAttr("quality_lookup", ip, country, target).toString()));
+                } catch (Exception error) {
+                    output = "暂时无法读取 IP 质量数据，请重试。";
+                }
+                String result = output;
+                runOnUiThread(() -> {
+                    if (isDestroyed() || !dialog.isShowing()) return;
+                    detail.setText(result);
+                    refresh.setEnabled(true);
+                });
+            });
+        });
+        content.setFocusableInTouchMode(true);
+        content.requestFocus();
+        refresh.performClick();
+    }
+
+    /** 把共用 Python 评分转换为可换行的中文摘要和逐项依据。 */
+    private String formatQuality(JSONObject data) throws org.json.JSONException {
+        StringBuilder text = new StringBuilder("人机流量比");
+        JSONObject traffic = data.optJSONObject("traffic");
+        if (traffic != null) {
+            JSONArray ratio = traffic.getJSONArray("ratio");
+            text.append(String.format(Locale.ROOT, "  人类 %.2f%% ／ 机器 %.2f%%", ratio.getDouble(0), ratio.getDouble(1)));
+            text.append("\nAS").append(data.optLong("asn")).append(" · ").append(traffic.optString("source"));
+            if (traffic.optBoolean("stale")) text.append(" · 缓存");
+            if (!traffic.optString("period").isEmpty()) text.append("\n").append(traffic.optString("period"));
+        } else {
+            text.append("  暂无实测");
+        }
+        text.append("\nIP 纯净度  ");
+        if (data.isNull("score")) text.append("暂无评分");
+        else text.append(data.optString("score")).append("/100 ").append(data.optString("risk")).append(" · IPNET");
+        JSONArray scenes = data.getJSONArray("scenes");
+        text.append("\n\n场景评估");
+        for (int i = 0; i < scenes.length(); i++) {
+            JSONObject scene = scenes.getJSONObject(i);
+            text.append("\n").append(scene.getString("name")).append("  ");
+            if (!scene.isNull("score")) text.append(scene.getInt("score")).append("/10  ");
+            text.append(scene.getString("status"));
+        }
+        text.append("\n\n评分依据");
+        for (int i = 0; i < scenes.length(); i++) {
+            JSONObject scene = scenes.getJSONObject(i);
+            text.append("\n\n").append(scene.getString("name"));
+            JSONArray reasons = scene.getJSONArray("reasons");
+            for (int j = 0; j < reasons.length(); j++) text.append("\n").append(reasons.getString(j));
+        }
+        return text.toString();
+    }
+
     /** 站点卡片。用户手动展开时显示 DNS 配置及证据说明。 */
     private final class Row {
         private final NetworkProbe.Target site;
@@ -285,7 +376,9 @@ public final class MainActivity extends Activity {
         private final TextView address;
         private final TextView timing;
         private final TextView details;
+        private final Button quality;
         private String shownIp = "";
+        private String shownCountry = "";
 
         Row(NetworkProbe.Target site) {
             this.site = site;
@@ -329,19 +422,25 @@ public final class MainActivity extends Activity {
             details.setTextIsSelectable(true);
             details.setPadding(dp(18), 0, 0, dp(10));
             details.setVisibility(View.GONE);
+            quality = new Button(MainActivity.this);
+            quality.setText("查看 IP 质量");
+            quality.setVisibility(View.GONE);
+            quality.setOnClickListener(view -> showIpQuality(shownIp, shownCountry));
+            card.addView(quality, new LinearLayout.LayoutParams(-1, -2));
             card.addView(details);
             line.setFocusable(true);
             line.setOnClickListener(view -> {
                 boolean collapsed = details.getVisibility() == View.GONE;
                 details.setVisibility(collapsed ? View.VISIBLE : View.GONE);
+                quality.setVisibility(collapsed && !shownIp.isEmpty() ? View.VISIBLE : View.GONE);
                 open.setText(collapsed ? "⌃" : "⌄");
             });
         }
 
         /** 用检测结果同步圆点、出口、耗时及展开内容。 */
         void update(NetworkProbe.Result result) {
-            String quality = result == null ? "pending" : result.quality();
-            int color = switch (quality) {
+            String state = result == null ? "pending" : result.quality();
+            int color = switch (state) {
                 case "green" -> 0xff168346;
                 case "yellow" -> 0xffba7900;
                 case "red" -> 0xffc52f38;
@@ -354,6 +453,8 @@ public final class MainActivity extends Activity {
             String shortStatus = result == null ? "待检测" : result.millis() >= 0
                     ? result.millis() + " 毫秒" : result.status().contains("超时") ? "超时" : "失败";
             shownIp = result == null ? "" : result.ip();
+            shownCountry = result == null ? "" : result.country();
+            quality.setVisibility(!shownIp.isEmpty() && details.getVisibility() == View.VISIBLE ? View.VISIBLE : View.GONE);
             SpannableStringBuilder title = new SpannableStringBuilder();
             if (result != null) appendFlag(title, result.country());
             heading.setText(title.append(site.name()));
@@ -440,6 +541,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         workers.shutdownNow();
+        qualityWorker.shutdownNow();
         super.onDestroy();
     }
 }

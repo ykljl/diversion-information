@@ -76,8 +76,8 @@ def allocate_ports(count: int) -> list[int]:
             item.close()
 
 
-def node_echoes(config: str, core: Path | None, nodes: set[str]) -> dict[str, tuple[str, str]]:
-    """用独立内核测量同一节点访问回显站的地址。代理凭据只通过内存传递。"""
+def node_checks(config: str, core: Path | None, nodes: set[str], worker) -> dict:
+    """通过独立本机内核，为各节点调用指定的回显检测函数。"""
     if core is None or not nodes:
         return {}
     sections = re.findall(r"(?ms)^- name: ([^\r\n]+)\r?\n(.*?)(?=^- name: |\Z)", config_section(config, "proxies"))
@@ -115,10 +115,9 @@ def node_echoes(config: str, core: Path | None, nodes: set[str]) -> dict[str, tu
                     else:
                         return {}
                     with ThreadPoolExecutor(max_workers=4) as pool:
-                        futures = {name: pool.submit(probe, ECHO, "本机代理端口", f"http://127.0.0.1:{port}")
+                        futures = {name: pool.submit(worker, f"http://127.0.0.1:{port}")
                                    for name, port in ports.items()}
-                        results = {name: task.result() for name, task in futures.items()}
-                    return {name: (result.egress, result.region) for name, result in results.items() if result.egress}
+                        return {name: task.result() for name, task in futures.items()}
                 finally:
                     if process.poll() is None:
                         process.kill()
@@ -127,24 +126,32 @@ def node_echoes(config: str, core: Path | None, nodes: set[str]) -> dict[str, tu
         return {}
 
 
-def locate(address: str) -> tuple[str, str]:
-    """从公网 IP 数据库查询归属地文字及国家代码，失败返回两个空值。"""
+def node_echoes(config: str, core: Path | None, nodes: set[str]) -> dict[str, tuple[str, str]]:
+    """测量指定节点实际访问回显站时的公网地址。"""
+    results = node_checks(config, core, nodes, lambda proxy: probe(ECHO, "本机代理端口", proxy))
+    return {name: (result.egress, result.region) for name, result in results.items() if result.egress}
+
+
+def locate(address: str) -> tuple[str, str, int | None]:
+    """从公网 IP 数据库查询归属地文字、国家代码及运营商 ASN。"""
     if not clean_ip(address, public=True):
-        return "", ""
-    url = f"https://ipwho.is/{address}?fields=success,country,country_code,region,city,connection.isp"
+        return "", "", None
+    url = f"https://ipwho.is/{address}?fields=success,country,country_code,region,city,connection.isp,connection.asn"
     try:
         result = subprocess.run([str(SYSTEM / "curl.exe"), "-q", "--silent", "--proto", "=https",
                                  "--max-time", "5", "--max-filesize", "16384", "--url", url],
                                 capture_output=True, timeout=7, check=True, creationflags=HIDDEN)
         data = json.loads(result.stdout)
         if not data.get("success"):
-            return "", ""
+            return "", "", None
         code = str(data.get("country_code", "")).upper()
         if not (len(code) == 2 and code.isascii() and code.isalpha()):
             code = ""
         values = [REGIONS.get(code, data.get("country")), data.get("region"),
                   data.get("city"), data.get("connection", {}).get("isp")]
         label = " · ".join(dict.fromkeys(LOCAL_NAMES.get(value, value[:90]) for value in values if isinstance(value, str) and value.isprintable()))
-        return label, code
+        network = data.get("connection", {}).get("asn")
+        asn = network if type(network) is int and 0 < network <= 4294967295 else None
+        return label, code, asn
     except (OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError):
-        return "", ""
+        return "", "", None

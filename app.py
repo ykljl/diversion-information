@@ -10,10 +10,15 @@ import sys
 # Python 自带的 Tkinter 创建窗口、表格、文件对话框及中文提示。
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
+import webbrowser
 # 项目模块负责网站清单、网络请求和 DNS 证据读取。
-from sites import SITES
+from sites import SITES, official_url
 from scan import ScanDetails, collect
 from flag_cells import FlagCells
+from domain_hover import DomainHover
+from ip_quality import risk_grade
+from quality_site import QualitySite, REFERENCE_RATIOS
+from scenario_policy import assess_scenes
 from probe import Result, local_proxy
 from dns_evidence import dns_label, load_evidence
 
@@ -27,6 +32,12 @@ FILTERS = {"全部网站": None, "国内": ("国内",), "国外": tuple(group fo
 FILTERS.update({f"国外 · {label}": (group,) for group, label in REGION_GROUPS[1][1]})
 
 MODES = ("系统静态代理", "本机网络／虚拟网卡", "本机代理端口")
+# 每种说明与 probe.proxy_for 的连接选择保持一致。
+MODE_HINTS = {
+    MODES[0]: "读取 Windows 手动代理或代理环境变量，遵循绕过设置。未配置时走本机网络。自动代理脚本（PAC）不在此模式处理。",
+    MODES[1]: "走本机网络路由。开启了虚拟网卡（TUN）时，由它接管匹配的流量。",
+    MODES[2]: "使用代理客户端显示的 HTTP 或 SOCKS5 端口，例如 http://127.0.0.1:7890。",
+}
 HELP = """Clash Verge 可用时，软件会自动读取本轮 Mihomo 日志。
 「观测到应答」来自本轮网站请求的日志；「逐域对照」是同一内核另发的 DNS 查询。
 「命中缓存」和「主解析池配置」说明缓存或配置情况。
@@ -87,12 +98,14 @@ class App:
         self.scan = ScanDetails()
         self.results = {}
         self.evidence = {}
+        self.quality_site = QualitySite()
+
         self.updates = Queue()
         self.running = False
         # 持有图像引用，确保 Tkinter 圆点在表格刷新后仍可见。
         self.dots = {kind: make_dot(root, color) for kind, (color, _) in QUALITY.items()}
         root.title("网络分流测试")
-        root.geometry("1130x740")
+        root.geometry("1230x760")
         root.minsize(830, 510)
         root.configure(background="#edf3f7")
         style = ttk.Style()
@@ -118,10 +131,10 @@ class App:
         self.mode = tk.StringVar(value=MODES[1])
         mode_box = ttk.Combobox(bar, state="readonly", values=MODES, textvariable=self.mode, width=17)
         mode_box.pack(side="left")
-        self.proxy = ttk.Entry(bar, width=25, state="disabled")
-        self.proxy.pack(side="left", padx=(6, 12))
+        self.proxy = ttk.Entry(bar, width=25)
         mode_box.bind("<<ComboboxSelected>>", self.switch_mode)
-        ttk.Label(bar, text="分类").pack(side="left", padx=(0, 4))
+        self.group_label = ttk.Label(bar, text="分类")
+        self.group_label.pack(side="left", padx=(12, 4))
         self.group = tk.StringVar(value="全部网站")
         group_box = ttk.Combobox(bar, state="readonly", textvariable=self.group, values=tuple(FILTERS), width=19)
         group_box.pack(side="left")
@@ -131,6 +144,8 @@ class App:
         self.import_button = ttk.Button(bar, text="导入证据", command=self.import_evidence)
         self.import_button.pack(side="left")
         ttk.Button(bar, text="DNS 说明", command=lambda: messagebox.showinfo("DNS 说明", HELP)).pack(side="left", padx=5)
+        self.mode_hint = tk.StringVar(value=MODE_HINTS[self.mode.get()])
+        ttk.Label(main, textvariable=self.mode_hint, wraplength=770, foreground="#38566b").pack(anchor="w", pady=(0, 7))
         self.status = tk.StringVar(value="就绪。选择分类可单独检测，例如「国外 · 谷歌」。")
         ttk.Label(main, textvariable=self.status, wraplength=770).pack(anchor="w", pady=(0, 8))
 
@@ -149,12 +164,15 @@ class App:
             ttk.Label(legend, text=label, image=self.dots[kind], compound="left",
                       padding=(0, 0, 18, 2)).grid(row=index // 2, column=index % 2, sticky="w")
 
+        ttk.Label(main, text="人机比按 ASN；悬停纯净度查看场景评分。% 为风险系数，/100 为纯净分，* 表示覆盖不全。",
+                  padding=(0, 0, 0, 6)).pack(anchor="w")
         frame = ttk.Frame(main)
         frame.pack(fill="both", expand=True)
-        self.tree = ttk.Treeview(frame, columns=("endpoint", "location", "status", "latency"), selectmode="browse")
+        self.tree = ttk.Treeview(frame, columns=("endpoint", "traffic", "purity", "location", "status", "latency"), selectmode="browse")
         for key, title, width, minimum in (
-            ("#0", "网站／域名", 245, 160), ("endpoint", "出口 IP／DNS", 295, 200),
-            ("location", "地址归属地", 220, 130), ("status", "响应／连接对端", 210, 155), ("latency", "耗时", 68, 65),
+            ("#0", "服务", 178, 135), ("endpoint", "出口 IP", 175, 137),
+            ("traffic", "人机流量比（人／机）", 184, 150), ("purity", "IP 纯净度", 150, 122),
+            ("location", "地址归属地", 215, 130), ("status", "响应状态", 195, 140), ("latency", "耗时", 88, 72),
         ):
             self.tree.heading(key, text=title, anchor="w")
             self.tree.column(key, width=width, minwidth=minimum, stretch=key != "latency")
@@ -164,29 +182,55 @@ class App:
                                 font=("Microsoft YaHei UI", 10, "bold"))
         self.tree.tag_configure("dns", background="#eff5f8", foreground="#37576c")
         self.flags = FlagCells(self.tree)
+        self.hover = DomainHover(self.tree, {site.host for site in SITES}, self.scenario_hint)
         scroll = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview)
 
         def sync_scroll(first: str, last: str) -> None:
             """更新滚动条，同时让旗帜跟随可见行移动。"""
             scroll.set(first, last)
+            self.hover.clear()
             self.flags.refresh()
 
-        self.tree.configure(yscrollcommand=sync_scroll)
-        self.tree.pack(side="left", fill="both", expand=True)
-        scroll.pack(side="right", fill="y")
-        self.details = tk.StringVar(value="点击网站可在此查看 DNS，也可点网站左侧箭头展开 DNS 行。")
+        horizontal = ttk.Scrollbar(frame, orient="horizontal", command=self.tree.xview)
+
+        def sync_horizontal(first: str, last: str) -> None:
+            """同步横向滚动的位置及旗帜和域名提示。"""
+            horizontal.set(first, last)
+            self.hover.clear()
+            self.flags.refresh()
+
+        self.tree.configure(yscrollcommand=sync_scroll, xscrollcommand=sync_horizontal)
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(0, weight=1)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        scroll.grid(row=0, column=1, sticky="ns")
+        horizontal.grid(row=1, column=0, sticky="ew")
+        self.details = tk.StringVar(value="悬停服务名可点域名打开官网。点 IP 复制，点指标打开质量网页。")
         self.tree.bind("<<TreeviewSelect>>", self.show_details)
-        self.detail_label = ttk.Label(main, textvariable=self.details, wraplength=770,
+        footer = ttk.Frame(main)
+        footer.pack(fill="x")
+        self.quality_button = ttk.Button(footer, text="打开 IP 质量网页", command=self.show_quality, state="disabled")
+        self.quality_button.pack(side="right", padx=(8, 0), pady=5)
+        self.detail_label = ttk.Label(footer, textvariable=self.details, wraplength=780,
                                       padding=(0, 8), compound="left")
-        self.detail_label.pack(anchor="w")
+        self.detail_label.pack(side="left", fill="x", expand=True)
+        self.tree.bind("<ButtonRelease-1>", self.open_table_action, add="+")
+        self.action_menu = tk.Menu(self.tree, tearoff=False)
+        self.tree.bind("<Button-3>", self.open_actions, add="+")
+        self.tree.bind("<Control-c>", lambda _: self.copy_selected_ip())
+        self.tree.bind("<Double-1>", self.open_official_from_table, add="+")
         self.render()
 
     def switch_mode(self, _event) -> None:
-        """只有本机端口模式接受手工输入。"""
-        enabled = self.mode.get() == MODES[2]
-        self.proxy.configure(state="normal" if enabled else "disabled")
-        if enabled and not self.proxy.get():
-            self.proxy.insert(0, "http://127.0.0.1:7890")
+        """按所选模式显示地址框和提示，保留用户上次输入的端口。"""
+        mode = self.mode.get()
+        self.mode_hint.set(MODE_HINTS[mode])
+        if mode == MODES[2]:
+            self.proxy.pack(side="left", padx=(6, 0), before=self.group_label)
+            if not self.proxy.get():
+                self.proxy.insert(0, "http://127.0.0.1:7890")
+        else:
+            self.proxy.pack_forget()
 
     def visible(self) -> tuple:
         """按国内及国外子类的显示顺序返回所选网站，供表格与检测使用。"""
@@ -213,6 +257,7 @@ class App:
 
         if not reset_scroll:
             remember("")
+        self.hover.clear()
         self.tree.delete(*self.tree.get_children())
         self.flags.reset()
         targets = self.visible()
@@ -234,37 +279,65 @@ class App:
                                      open=open_state.get(parent, True), tags=("category",))
                 for site in sites:
                     # 站点默认只显示结果行，手动展开的 DNS 在同一视图刷新时保留。
-                    self.tree.insert(parent, "end", iid=site.host, text=f"{site.name}  ·  {site.host}",
+                    self.tree.insert(parent, "end", iid=site.host, text=site.name,
                                      open=open_state.get(site.host, False))
-                    self.tree.insert(site.host, "end", iid=site.host + ":dns", text="DNS", tags=("dns",))
+                    self.tree.insert(site.host, "end", iid=site.host + ":dns", text="DNS／出口来源", tags=("dns",))
                     self.update_row(site)
         self.tree.yview_moveto(position)
         if selected and self.tree.exists(selected[0]):
             self.tree.selection_set(selected[0])
 
+    def outlets_for(self, host: str) -> tuple[tuple[tuple[str, str], ...], str]:
+        """返回该站点的出口及证据来源，优先使用可验证的站点回显。"""
+        result = self.results.get(host)
+        if result and result.egress:
+            return ((result.egress, result.region),), "站点回显"
+        _, imported = self.evidence.get(host, ("", ""))
+        if imported:
+            return ((imported, ""),), "导入证据"
+        return self.scan.addresses.get(host, ((), ""))
+
+    def ratio_for(self, address: str) -> tuple[float, float] | None:
+        """按 ASN 查询统计，并优先保留用户核对后录入的比例。"""
+        asn = self.scan.asns.get(address)
+        return self.scan.ratios.get(asn)
+
     def update_row(self, site) -> None:
-        """刷新一个站点的两行，分别显示出口和 DNS。"""
+        """刷新该站点的摘要行及默认折叠的证据行。"""
         if not self.tree.exists(site.host):
             return
         result = self.results.get(site.host, Result("待检测"))
-        imported_dns, imported_ip = self.evidence.get(site.host, ("", ""))
-        samples, source = self.scan.addresses.get(site.host, ((), ""))
-        locations = ""
-        locations_codes = ()
-        if result.egress:
-            ip = f"{result.egress}（站点回显）"
-            locations = self.scan.location(result.egress, result.region)
-            locations_codes = (self.scan.country(result.egress, result.region),)
-        elif imported_ip:
-            ip = f"{imported_ip}（导入证据）"
-            locations = self.scan.location(imported_ip)
-            locations_codes = (self.scan.country(imported_ip),)
-        elif samples:
-            ip = "、".join(address for address, _ in samples) + f"（{source}）"
-            locations = "；".join(dict.fromkeys(self.scan.location(addr, region) for addr, region in samples))
-            locations_codes = tuple(self.scan.country(addr, region) for addr, region in samples)
-        else:
-            ip = "本轮无出口证据" if site.host in self.results else "待检测"
+        imported_dns, _ = self.evidence.get(site.host, ("", ""))
+        outlets, source = self.outlets_for(site.host)
+        ip = "本轮无出口证据" if site.host in self.results else "待检测"
+        traffic, purity = "—", "—"
+        if outlets:
+            address = outlets[0][0]
+            ip = address
+            ratio = self.ratio_for(address)
+            score = self.scan.purity.get(address)
+            estimated = self.scan.ipnet.get(address)
+            if ratio:
+                stale = "（缓存）" if self.scan.traffic_meta.get(self.scan.asns.get(address), {}).get("stale") else ""
+                traffic = f"{ratio[0]:.2f}%／{ratio[1]:.2f}%{stale}"
+            elif reference := REFERENCE_RATIOS.get(self.scan.asns.get(address)):
+                traffic = f"{reference[0]:.2f}%／{reference[1]:.2f}%（参考）"
+            else:
+                traffic = "暂无实测"
+            if score is not None:
+                grade, _ = risk_grade(score, "IPPure")
+                purity = f"{score:g}% {grade}"
+            elif estimated is not None:
+                value, complete = estimated
+                grade, _ = risk_grade(value, "IPNET")
+                purity = f"{value:g}/100 {grade}{'*' if not complete else ''}"
+            else:
+                purity = "未评分"
+            if len(outlets) > 1:
+                ip += f"  +{len(outlets) - 1}"
+                traffic, purity = "查看各出口", "查看各出口"
+        locations = "；".join(dict.fromkeys(self.scan.location(address, region) for address, region in outlets))
+        locations_codes = tuple(self.scan.country(address, region) for address, region in outlets)
         dns = dns_label(self.scan.windows.get(site.host, set()), result.pid)
         if site.host in self.results:
             fake_peer = result.peer.startswith(("198.18.", "198.19."))
@@ -280,10 +353,11 @@ class App:
         quality = quality_for(self.results.get(site.host))
         locations = self.flags.location(site.host, locations_codes, locations)
         self.tree.item(site.host, image=self.dots[quality],
-                       values=(ip, locations, result.status, f"{result.ms} 毫秒" if result.ms is not None else "—"))
+                       values=(ip, traffic, purity, locations, result.status,
+                               f"{result.ms} 毫秒" if result.ms is not None else "—"))
         title = "代理连接对端" if result.proxied else "虚拟网卡地址" if result.peer.startswith(("198.18.", "198.19.")) else "连接对端"
         peer = f"{title} {result.peer}" if result.peer else ""
-        self.tree.item(site.host + ":dns", values=(dns or "待检测", "", peer, ""))
+        self.tree.item(site.host + ":dns", values=(dns or "待检测", "", "", source, peer, ""))
 
     def start(self) -> None:
         """校验代理输入、清空上一轮证据，并开启后台检测。"""
@@ -298,8 +372,9 @@ class App:
         self.identity.set("正在识别本机网卡和直连公网……")
         self.direct_label.configure(text="", image="")
         self.detail_label.configure(image="")
+        self.quality_button.state(["disabled"])
         self.evidence.clear()
-        self.details.set("点击网站可在此查看 DNS，也可点网站左侧箭头展开 DNS 行。")
+        self.details.set("悬停服务名可点域名打开官网。点 IP 复制，点指标打开质量网页。")
         self.running = True
         self.run_button.state(["disabled"])
         self.import_button.state(["disabled"])
@@ -337,7 +412,7 @@ class App:
                     if set(self.tree.selection()).intersection({site.host, site.host + ":dns"}):
                         self.show_details()
                     if len(self.results) == self.total:
-                        self.status.set("网站请求完成，正在测量同节点出口和查询归属地……")
+                        self.status.set("网站请求完成，正在补充出口、归属地和可用的 IP 指标……")
                     else:
                         self.status.set(f"正在检测 {len(self.results)}／{self.total}")
                 self.update_summary()
@@ -360,35 +435,142 @@ class App:
             for sample, _ in samples:
                 counters = counts.setdefault(sample, [0, 0])
                 counters[1] += 1
-        preview = "　".join(f"{ip}（回显或导入 {actual}／对照 {reference}）"
+        preview = "　".join(f"{ip}（{actual + reference} 站）"
                             for ip, (actual, reference) in list(counts.items())[:6])
         if len(counts) > 6:
             preview += f"　共 {len(counts)} 个地址，完整结果见各站点。"
         self.summary.set(f"出口汇总　{preview or '暂未观测到出口地址'}")
 
     def show_details(self, _event=None) -> None:
-        """将选中站点的出口、DNS 和连接对端完整显示在表格下方。"""
+        """在底部显示选中服务的完整地址、出口证据、DNS 和路由。"""
         selection = self.tree.selection()
-        if not selection or selection[0].startswith(("region:", "category:")):
+        host = selection[0].removesuffix(":dns") if selection else ""
+        if not self.tree.exists(host + ":dns"):
             self.detail_label.configure(image="")
-            self.details.set("点击网站可在此查看 DNS，也可点网站左侧箭头展开 DNS 行。")
+            self.quality_button.state(["disabled"])
+            self.details.set("悬停服务名可点域名打开官网。点 IP 复制，点指标打开质量网页。")
             return
+        outlets, source = self.outlets_for(host)
+        self.quality_button.state(["!disabled"] if outlets else ["disabled"])
+        icons = self.flags.countries.get(host, ())
+        self.detail_label.configure(image=icons[0] if icons else "")
+        _, _, _, location, status, latency = self.tree.item(host, "values")
+        dns, _, _, _, peer, _ = self.tree.item(host + ":dns", "values")
+        route = self.scan.route(host, self.results.get(host, Result("")))
+        extras = [item for item in (location.strip(), f"命中路由 {route}" if route else "", peer,
+                                    latency if latency != "—" else "") if item]
+        result = self.results.get(host)
+        imported_ip = self.evidence.get(host, ("", ""))[1]
+        if result and result.egress and imported_ip and imported_ip != result.egress:
+            extras.append(f"导入出口 {imported_ip} 与站点回显不同")
+        addresses = "、".join(ip for ip, _ in outlets) or "暂无"
+        evidence = f"（{source}）" if source else ""
+        name = next(site.name for site in SITES if site.host == host)
+        self.details.set(f"{name}　出口 {addresses}{evidence}　·　DNS {dns}\n{status}　" + "　·　".join(extras))
+
+    def copy_ips(self, addresses: tuple[str, ...]) -> None:
+        """复制原始出口 IP，每行一个，多出口都保留完整。"""
+        if not addresses:
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append("\n".join(addresses))
+        self.status.set("已复制出口 IP" if len(addresses) == 1 else f"已复制 {len(addresses)} 个出口 IP")
+
+    def copy_selected_ip(self):
+        """支持键盘快捷键复制选中站点的全部出口。"""
+        selection = self.tree.selection()
         if selection:
-            host = selection[0].removesuffix(":dns")
-            endpoint, location, status, latency = self.tree.item(host, "values")
-            icons = self.flags.countries.get(host, ())
-            self.detail_label.configure(image=icons[0] if icons else "")
-            location = location.strip()
-            dns, _, peer, _ = self.tree.item(host + ":dns", "values")
-            quality = QUALITY[quality_for(self.results.get(host))][1]
-            route = self.scan.route(host, self.results.get(host, Result("")))
-            route_text = f"命中路由 {route}" if route else ""
-            extras = [item for item in (location, route_text, peer, latency if latency != "—" else "") if item]
-            imported_ip = self.evidence.get(host, ("", ""))[1]
-            result = self.results.get(host)
-            if result and result.egress and imported_ip and imported_ip != result.egress:
-                extras.append(f"导入出口 {imported_ip} 与站点回显不同")
-            self.details.set(f"{host}　{quality}　出口 {endpoint}　·　DNS {dns}\n{status}　" + "　·　".join(extras))
+            outlets, _ = self.outlets_for(selection[0].removesuffix(":dns"))
+            self.copy_ips(tuple(ip for ip, _ in outlets))
+        return "break"
+
+    def open_table_action(self, event):
+        """点击出口地址复制，点击人机比或纯净度打开内置网站。"""
+        if self.tree.identify_region(event.x, event.y) != "cell":
+            return None
+        row = self.tree.identify_row(event.y)
+        outlets, _ = self.outlets_for(row)
+        if not outlets:
+            return None
+        column = self.tree.identify_column(event.x)
+        if column == "#1":
+            self.copy_ips(tuple(ip for ip, _ in outlets))
+        elif column in ("#2", "#3"):
+            self.show_quality(outlets[0][0])
+        return None
+
+    def open_official_from_table(self, event):
+        """双击服务名称可直接访问官网，箭头仍用于展开。"""
+        if self.tree.identify_column(event.x) != "#0":
+            return None
+        row = self.tree.identify_row(event.y)
+        if row in self.hover.hosts and self.tree.identify_element(event.x, event.y).rsplit(".", 1)[-1] in ("text", "image"):
+            webbrowser.open(official_url(row))
+            return "break"
+        return None
+
+    def open_actions(self, event):
+        """右键提供逐个出口的复制、详情链接和官网入口。"""
+        host = self.tree.identify_row(event.y).removesuffix(":dns")
+        if host not in self.hover.hosts:
+            return
+        menu = self.action_menu
+        menu.delete(0, "end")
+        menu.add_command(label="打开服务官网 ↗", command=lambda: webbrowser.open(official_url(host)))
+        outlets, _ = self.outlets_for(host)
+        for address, _ in outlets:
+            menu.add_command(label=f"复制 {address}", command=lambda ip=address: self.copy_ips((ip,)))
+            menu.add_command(label=f"查看 {address} 的质量", command=lambda ip=address: self.show_quality(ip))
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def quality_snapshot(self, address: str) -> dict:
+        """收集一个出口的同轮证据，供悬浮提示和自有网页共用。"""
+        snapshot = self.scan
+        hosts = {}
+        region = ""
+        for host, result in self.results.items():
+            outlets, source = self.outlets_for(host)
+            matches = [code for ip, code in outlets if ip == address]
+            if matches:
+                region = region or matches[0]
+                if result.egress == address and source == "站点回显" and result.http_status:
+                    hosts[host] = result.http_status
+        asn = snapshot.asns.get(address)
+        return {"asn": asn, "ratio": self.ratio_for(address), "traffic": snapshot.traffic_meta.get(asn),
+                "ippure": snapshot.purity.get(address), "location": snapshot.location(address, region),
+                "intelligence": snapshot.intelligence.get(address), "observed": hosts,
+                "country": snapshot.country(address, region)}
+
+    def scenario_hint(self, host: str) -> str:
+        """从本轮缓存直接生成悬浮推荐，鼠标停留时不联网。"""
+        outlets, _ = self.outlets_for(host)
+        if not outlets:
+            return ""
+        address = outlets[0][0]
+        data = self.quality_snapshot(address)
+        scenes = assess_scenes(data["intelligence"] or {}, data["observed"], scan_country=data["country"],
+                               traffic=data["traffic"])
+        lines = [f"{address}　场景推荐", "满分 10 分 · 网络评估"]
+        for item in scenes:
+            score_text = f"{item['score']}/10" if item["score"] is not None else "—"
+            lines.append(f"{item['name']}　{score_text}　{item['status']}")
+        if len(outlets) > 1:
+            lines.append("显示首个出口，其他地址可从右键打开。")
+        return "\n".join(lines)
+
+    def show_quality(self, address: str = "") -> None:
+        """在自己的质量网页查看选中出口，携带同轮的网络证据。"""
+        if not address:
+            selection = self.tree.selection()
+            if selection:
+                outlets, _ = self.outlets_for(selection[0].removesuffix(":dns"))
+                address = outlets[0][0] if outlets else ""
+        if address:
+            self.quality_site.snapshots[address] = self.quality_snapshot(address)
+            self.quality_site.open(address)
 
     def import_evidence(self) -> None:
         """导入经用户核实的 CSV，保留其证据来源标签。"""

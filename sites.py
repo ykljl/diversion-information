@@ -62,3 +62,17 @@ SITES = (
     Site("Coinbase", "国际", "coinbase.com", TRACE, "trace"),
     Site("币安", "国际", "www.binance.com"),
 )
+
+
+# 测速或服务接口可能不是网站主页，以下入口用于主动点击访问。
+OFFICIAL_SITES = {
+    "necaptcha.nosdn.127.net": "https://www.163.com/",
+    "perfops.byte-test.com": "https://www.bytedance.com/",
+    "gateway.discord.gg": "https://discord.com/",
+    "registry.npmjs.org": "https://www.npmjs.com/",
+}
+
+
+def official_url(host: str) -> str:
+    """为清单内的服务返回 HTTPS 官网地址。"""
+    return OFFICIAL_SITES.get(host, f"https://{host}/")

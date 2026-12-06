@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>IP 质量检测 · 网络分流测试</title><link rel="icon" href="data:,"><link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script></head>
+<body><main>
+<header><strong>网络分流测试</strong><h1>IP 质量检测</h1></header>
+<form id="query">
+<label>公网 IP<input id="address" placeholder="IPv4 或 IPv6" autocomplete="off" maxlength="64" required></label>
+<label>目标市场<input id="market" placeholder="TikTok / Meta，如 JP" autocomplete="off" maxlength="2"></label>
+<button id="submit">查询</button>
+</form>
+<p id="notice" role="status"></p>
+<section id="report" hidden>
+<div class="summary">
+<div><span class="eyebrow">出口 IP</span><strong class="address" id="ip"></strong><button id="copy" type="button">复制 IP</button></div>
+<div><span class="eyebrow">人机流量比</span><strong id="ratio"></strong><div class="bar" id="bar" hidden><i></i></div><p class="hint" id="ratio-source"></p></div>
+<div><span class="eyebrow">IP 纯净度</span><strong id="risk"></strong><p class="hint" id="risk-source"></p></div>
+</div>
+<section class="scenes" aria-labelledby="scene-heading">
+<h2 id="scene-heading">场景评估</h2>
+<p class="hint">按已查得的指标计算场景参考分，满分 10 分。<span id="rules-version"></span></p>
+<div id="scenes" class="scene-grid"></div>
+</section>
+<section class="facts"><h2>网络信息</h2><dl><dt>ASN</dt><dd id="asn"></dd><dt>归属地</dt><dd id="location"></dd></dl></section>
+</section>
+</main></body></html>

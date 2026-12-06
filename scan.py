@@ -56,9 +56,16 @@ class ScanDetails:
         """优先返回城市和运营商，保留站点回显提供的地区作为后备。"""
         if not address:
             return ""
-        if address in self.locations:
-            return self.locations[address]
+        label, _ = self.locations.get(address, ("", ""))
+        if label:
+            return label
         return REGIONS.get(region, region) if region else "归属地待确认"
+
+
+    def country(self, address: str, region: str = "") -> str:
+        """返回与显示归属地对应的国家代码，回显地区可作为后备。"""
+        _, country = self.locations.get(address, ("", ""))
+        return country or region
 
 
 def collect(targets: tuple, mode: str, proxy: str, updates: Queue) -> None:
@@ -139,6 +146,6 @@ def collect(targets: tuple, mode: str, proxy: str, updates: Queue) -> None:
             egresses.setdefault(*sample)
     with ThreadPoolExecutor(max_workers=4) as pool:
         locations = pool.map(locate, egresses)
-        details.locations = {address: location for address, location in zip(egresses, locations) if location}
+        details.locations = {address: location for address, location in zip(egresses, locations) if any(location)}
     details.note = "已采集 Mihomo 路由日志与逐域 DNS 对照。" if monitor.ready.is_set() else windows_note
     updates.put((None, details))

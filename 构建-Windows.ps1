@@ -15,6 +15,7 @@ if (!(Test-Path -LiteralPath $python)) {
 & $python -m pip install 'pyinstaller==6.22.3'
 if ($LASTEXITCODE -ne 0) { throw '安装 Windows 构建依赖失败。' }
 & $python -m PyInstaller --noconfirm --clean --onefile --windowed --noupx `
+    --add-data (Join-Path $root 'flags;flags') `
     --name 'Diversion-Information-Windows-x64' --distpath $out `
     --workpath (Join-Path $cache 'pyinstaller-work') --specpath $cache (Join-Path $root 'app.py')
 if ($LASTEXITCODE -ne 0) { throw '生成 Windows 程序失败。' }

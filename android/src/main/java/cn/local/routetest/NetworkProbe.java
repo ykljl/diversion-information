@@ -35,12 +35,14 @@ final class NetworkProbe {
         }
     }
 
-    record Result(String status, long millis, String quality, String ip, String location) {}
+    record Result(String status, long millis, String quality, String ip, String location, String country) {}
+
+    record Location(String label, String country) {}
 
     record NetworkInfo(String local, String dns) {}
 
     private final PyObject python;
-    private final Map<String, String> locations = new ConcurrentHashMap<>();
+    private final Map<String, Location> locations = new ConcurrentHashMap<>();
 
     NetworkProbe(PyObject python) {
         this.python = python;
@@ -92,7 +94,7 @@ final class NetworkProbe {
                         : error instanceof UnknownHostException ? "域名解析失败"
                         : error instanceof SSLException || error.getCause() instanceof CertificateException
                         ? "安全连接验证失败" : "连接失败";
-                return new Result(message, -1, "red", "", "");
+                return new Result(message, -1, "red", "", "", "");
             }
         } finally {
             if (connection != null) connection.disconnect();
@@ -103,14 +105,15 @@ final class NetworkProbe {
                     status, elapsed, echo).toString());
             String ip = data.optString("address");
             String region = data.optString("region");
-            String location = ip.isEmpty() ? "" : locations.computeIfAbsent(ip, NetworkProbe::locate);
+            Location location = ip.isEmpty() ? new Location("", "") : locations.computeIfAbsent(ip, NetworkProbe::locate);
+            String country = location.country().isEmpty() ? region : location.country();
             String statusText = status >= 200 && status < 300 ? "请求成功"
                     : status < 400 ? "站点返回跳转" : "收到站点响应";
             return new Result(statusText + "（HTTP " + status + "）", elapsed,
                     data.optString("quality", "red"), ip,
-                    location.isEmpty() ? region : location);
+                    location.label().isEmpty() ? region : location.label(), country);
         } catch (Exception error) {
-            return new Result("无法读取检测结果", -1, "red", "", "");
+            return new Result("无法读取检测结果", -1, "red", "", "", "");
         }
     }
 
@@ -138,14 +141,14 @@ final class NetworkProbe {
     }
 
     /** 仅向数据库查询已经验证为公网地址的回显，返回地区和运营商。 */
-    private static String locate(String ip) {
+    private static Location locate(String ip) {
         HttpsURLConnection connection = null;
         try {
-            connection = open("https://ipwho.is/" + ip + "?fields=success,country,region,city,connection.isp");
-            if (connection.getResponseCode() != 200) return "";
+            connection = open("https://ipwho.is/" + ip + "?fields=success,country,country_code,region,city,connection.isp");
+            if (connection.getResponseCode() != 200) return new Location("", "");
             try (InputStream input = connection.getInputStream()) {
                 JSONObject data = new JSONObject(readSmall(input));
-                if (!data.optBoolean("success")) return "";
+                if (!data.optBoolean("success")) return new Location("", "");
                 List<String> parts = new ArrayList<>();
                 for (String key : new String[]{"country", "region", "city"}) {
                     String value = data.optString(key);
@@ -154,10 +157,12 @@ final class NetworkProbe {
                 JSONObject provider = data.optJSONObject("connection");
                 String isp = provider == null ? "" : provider.optString("isp");
                 if (!isp.isEmpty()) parts.add(isp);
-                return android.text.TextUtils.join(" · ", parts);
+                String country = data.optString("country_code");
+                if (!country.matches("[A-Za-z]{2}")) country = "";
+                return new Location(android.text.TextUtils.join(" · ", parts), country);
             }
         } catch (Exception error) {
-            return "";
+            return new Location("", "");
         } finally {
             if (connection != null) connection.disconnect();
         }

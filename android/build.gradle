@@ -12,10 +12,13 @@ android {
         applicationId 'cn.local.routetest'
         minSdk 24
         targetSdk 34
-        versionCode 1
-        versionName '1.0.0'
+        versionCode 2
+        versionName '1.1.0'
         ndk { abiFilters 'arm64-v8a', 'x86_64' }
     }
+
+    // 双端共用 PNG 旗帜目录，打包后离线读取。
+    sourceSets.main.assets.srcDir '../flags'
 
     signingConfigs {
         release {

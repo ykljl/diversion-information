@@ -11,7 +11,7 @@ from sites import SITES, Site
 
 def site_list() -> str:
     """按国内、国外子分类返回包含完整 HTTPS 地址的站点清单。"""
-    groups = ("国内", "谷歌", "人工智能", "开发", "国际")
+    groups = ("国内", "谷歌", "人工智能", "媒体社交", "开发", "国际")
     return json.dumps([asdict(site) | {"url": site.url} for group in groups
                        for site in SITES if site.group == group], ensure_ascii=False)
 

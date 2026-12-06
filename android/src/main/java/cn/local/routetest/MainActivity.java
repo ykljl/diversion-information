@@ -1,9 +1,15 @@
 package cn.local.routetest;
 
 import android.app.Activity;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.GradientDrawable;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
+import android.text.style.ImageSpan;
 import android.os.Bundle;
 import android.view.Gravity;
 import android.view.View;
@@ -19,11 +25,14 @@ import com.chaquo.python.Python;
 import com.chaquo.python.android.AndroidPlatform;
 import org.json.JSONArray;
 
+import java.io.IOException;
+import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -34,11 +43,12 @@ public final class MainActivity extends Activity {
     private static final int TEAL = 0xff176866;
     private static final int BACKGROUND = 0xffedf3f7;
     private static final String[] FILTERS = {"全部网站", "国内", "国外", "国外 · 谷歌",
-            "国外 · 人工智能", "国外 · 开发", "国外 · 其他国际网站"};
+            "国外 · 人工智能", "国外 · 媒体社交", "国外 · 开发", "国外 · 其他国际网站"};
 
     private final ExecutorService workers = Executors.newFixedThreadPool(6);
     private final List<NetworkProbe.Target> sites = new ArrayList<>();
     private final Map<String, NetworkProbe.Result> results = new LinkedHashMap<>();
+    private final Map<String, Bitmap> flags = new LinkedHashMap<>();
     private final Map<String, Row> rows = new LinkedHashMap<>();
     private NetworkProbe network;
     private NetworkProbe.NetworkInfo info;
@@ -136,8 +146,9 @@ public final class MainActivity extends Activity {
             case 2 -> !site.group().equals("国内");
             case 3 -> site.group().equals("谷歌");
             case 4 -> site.group().equals("人工智能");
-            case 5 -> site.group().equals("开发");
-            case 6 -> site.group().equals("国际");
+            case 5 -> site.group().equals("媒体社交");
+            case 6 -> site.group().equals("开发");
+            case 7 -> site.group().equals("国际");
             default -> true;
         }).collect(java.util.stream.Collectors.toList());
     }
@@ -265,14 +276,46 @@ public final class MainActivity extends Activity {
             String shortStatus = result == null ? "待检测" : result.millis() >= 0
                     ? result.millis() + " 毫秒" : result.status();
             String ip = result == null || result.ip().isEmpty() ? "" : " · " + result.ip();
-            heading.setText(site.name() + ip + "  ·  " + shortStatus);
+            SpannableStringBuilder title = new SpannableStringBuilder(site.name());
+            if (result != null && !ip.isEmpty()) {
+                title.append("  ");
+                appendFlag(title, result.country());
+            }
+            heading.setText(title.append(ip).append("  ·  ").append(shortStatus));
             String egress = result == null ? "待检测" : result.ip().isEmpty()
                     ? "本轮无站点回显" : result.ip() + (result.location().isEmpty() ? "" : " · " + result.location());
-            details.setText(site.host() + "\n出口  " + egress
-                    + (result == null ? "" : "\n状态  " + result.status())
+            SpannableStringBuilder expanded = new SpannableStringBuilder(site.host() + "\n出口  ");
+            if (result != null) appendFlag(expanded, result.country());
+            details.setText(expanded.append(egress).append(
+                    (result == null ? "" : "\n状态  " + result.status())
                     + "\n系统 DNS 配置  " + (info == null ? "尚未读取" : info.dns())
-                    + "\n该域名的实际 DNS 上游未观测。");
+                    + "\n该域名的实际 DNS 上游未观测。"));
         }
+    }
+
+    /** 根据两字母代码读取本地 PNG，并将旗帜插入归属地旁边。 */
+    private void appendFlag(SpannableStringBuilder text, String country) {
+        if (!country.matches("[A-Za-z]{2}")) return;
+        String key = country.toLowerCase(Locale.ROOT);
+        if (!flags.containsKey(key)) {
+            Bitmap bitmap = null;
+            try (InputStream image = getAssets().open(key + ".png")) {
+                bitmap = BitmapFactory.decodeStream(image);
+            } catch (IOException ignored) {
+                // 未收录的地区继续显示文字。
+            }
+            flags.put(key, bitmap);
+        }
+        Bitmap bitmap = flags.get(key);
+        if (bitmap == null) return;
+        float scale = Math.min(dp(20) / (float) bitmap.getWidth(), dp(14) / (float) bitmap.getHeight());
+        BitmapDrawable drawable = new BitmapDrawable(getResources(), bitmap);
+        drawable.setBounds(0, 0, Math.round(bitmap.getWidth() * scale),
+                Math.round(bitmap.getHeight() * scale));
+        int start = text.length();
+        text.append("\uFFFC ");
+        text.setSpan(new ImageSpan(drawable, ImageSpan.ALIGN_BOTTOM), start, start + 1,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
     }
 
     /** 统一创建带主题颜色的文字控件。 */

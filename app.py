@@ -13,13 +13,15 @@ from tkinter import filedialog, messagebox, ttk
 # 项目模块负责网站清单、网络请求和 DNS 证据读取。
 from sites import SITES
 from scan import ScanDetails, collect
+from flag_cells import FlagCells
 from probe import Result, local_proxy
 from dns_evidence import dns_label, load_evidence
 
 # 按网站所属类别组织清单。出口归属地在检测结果列单独显示。
 REGION_GROUPS = (
     ("国内", (("国内", "国内"),)),
-    ("国外", (("谷歌", "谷歌"), ("人工智能", "人工智能"), ("开发", "开发"), ("国际", "其他国际网站"))),
+    ("国外", (("谷歌", "谷歌"), ("人工智能", "人工智能"),
+             ("媒体社交", "媒体社交"), ("开发", "开发"), ("国际", "其他国际网站"))),
 )
 FILTERS = {"全部网站": None, "国内": ("国内",), "国外": tuple(group for group, _ in REGION_GROUPS[1][1])}
 FILTERS.update({f"国外 · {label}": (group,) for group, label in REGION_GROUPS[1][1]})
@@ -105,8 +107,12 @@ class App:
         ttk.Label(main, text="网络分流测试", font=("Microsoft YaHei UI", 23, "bold"), foreground="#163349").pack(anchor="w")
         self.summary = tk.StringVar(value="点击「开始检测」查看出口汇总。")
         ttk.Label(main, textvariable=self.summary, wraplength=1000, padding=(0, 10)).pack(anchor="w")
+        identity_bar = ttk.Frame(main, padding=(0, 0, 0, 8))
+        identity_bar.pack(fill="x")
         self.identity = tk.StringVar(value="本机地址与直连公网将在检测后显示。")
-        ttk.Label(main, textvariable=self.identity, wraplength=1000, padding=(0, 0, 0, 8)).pack(anchor="w")
+        ttk.Label(identity_bar, textvariable=self.identity).pack(side="left")
+        self.direct_label = ttk.Label(identity_bar, compound="left", wraplength=640)
+        self.direct_label.pack(side="left", padx=(10, 0))
         bar = ttk.Frame(main)
         bar.pack(fill="x", pady=(0, 10))
         self.mode = tk.StringVar(value=MODES[1])
@@ -157,13 +163,22 @@ class App:
         self.tree.tag_configure("category", background="#e7eff4", foreground="#37576c",
                                 font=("Microsoft YaHei UI", 10, "bold"))
         self.tree.tag_configure("dns", background="#eff5f8", foreground="#37576c")
+        self.flags = FlagCells(self.tree)
         scroll = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=scroll.set)
+
+        def sync_scroll(first: str, last: str) -> None:
+            """更新滚动条，同时让旗帜跟随可见行移动。"""
+            scroll.set(first, last)
+            self.flags.refresh()
+
+        self.tree.configure(yscrollcommand=sync_scroll)
         self.tree.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
         self.details = tk.StringVar(value="点击网站可在此查看 DNS，也可点网站左侧箭头展开 DNS 行。")
         self.tree.bind("<<TreeviewSelect>>", self.show_details)
-        ttk.Label(main, textvariable=self.details, wraplength=770, padding=(0, 8)).pack(anchor="w")
+        self.detail_label = ttk.Label(main, textvariable=self.details, wraplength=770,
+                                      padding=(0, 8), compound="left")
+        self.detail_label.pack(anchor="w")
         self.render()
 
     def switch_mode(self, _event) -> None:
@@ -199,6 +214,7 @@ class App:
         if not reset_scroll:
             remember("")
         self.tree.delete(*self.tree.get_children())
+        self.flags.reset()
         targets = self.visible()
         for region, categories in REGION_GROUPS:
             region_sites = tuple(site for site in targets if site.group in dict(categories))
@@ -234,15 +250,19 @@ class App:
         imported_dns, imported_ip = self.evidence.get(site.host, ("", ""))
         samples, source = self.scan.addresses.get(site.host, ((), ""))
         locations = ""
+        locations_codes = ()
         if result.egress:
             ip = f"{result.egress}（站点回显）"
             locations = self.scan.location(result.egress, result.region)
+            locations_codes = (self.scan.country(result.egress, result.region),)
         elif imported_ip:
             ip = f"{imported_ip}（导入证据）"
             locations = self.scan.location(imported_ip)
+            locations_codes = (self.scan.country(imported_ip),)
         elif samples:
             ip = "、".join(address for address, _ in samples) + f"（{source}）"
             locations = "；".join(dict.fromkeys(self.scan.location(addr, region) for addr, region in samples))
+            locations_codes = tuple(self.scan.country(addr, region) for addr, region in samples)
         else:
             ip = "本轮无出口证据" if site.host in self.results else "待检测"
         dns = dns_label(self.scan.windows.get(site.host, set()), result.pid)
@@ -258,6 +278,7 @@ class App:
         if imported_dns:
             dns = "；".join(part for part in (f"{imported_dns}（导入证据）", dns) if part)
         quality = quality_for(self.results.get(site.host))
+        locations = self.flags.location(site.host, locations_codes, locations)
         self.tree.item(site.host, image=self.dots[quality],
                        values=(ip, locations, result.status, f"{result.ms} 毫秒" if result.ms is not None else "—"))
         title = "代理连接对端" if result.proxied else "虚拟网卡地址" if result.peer.startswith(("198.18.", "198.19.")) else "连接对端"
@@ -275,6 +296,8 @@ class App:
         self.results.clear()
         self.scan = ScanDetails()
         self.identity.set("正在识别本机网卡和直连公网……")
+        self.direct_label.configure(text="", image="")
+        self.detail_label.configure(image="")
         self.evidence.clear()
         self.details.set("点击网站可在此查看 DNS，也可点网站左侧箭头展开 DNS 行。")
         self.running = True
@@ -297,7 +320,11 @@ class App:
                     self.scan = data
                     lan = "、".join(data.machine.lan) or "未识别"
                     direct = "；".join(f"{address}（{data.location(address, region)}）" for address, region in data.direct)
-                    self.identity.set(f"本机局域网 IP  {lan}    ｜    直连公网 IP  {direct or '本轮未确认直连出口'}")
+                    self.identity.set(f"本机局域网 IP  {lan}")
+                    countries = {data.country(address, region) for address, region in data.direct}
+                    icon = self.flags.icon(next(iter(countries))) if len(countries) == 1 else None
+                    self.direct_label.configure(text=f"  直连公网 IP  {direct or '本轮未确认直连出口'}",
+                                                image=icon or "")
                     self.running = False
                     self.run_button.state(["!disabled"])
                     self.import_button.state(["!disabled"])
@@ -343,11 +370,15 @@ class App:
         """将选中站点的出口、DNS 和连接对端完整显示在表格下方。"""
         selection = self.tree.selection()
         if not selection or selection[0].startswith(("region:", "category:")):
+            self.detail_label.configure(image="")
             self.details.set("点击网站可在此查看 DNS，也可点网站左侧箭头展开 DNS 行。")
             return
         if selection:
             host = selection[0].removesuffix(":dns")
             endpoint, location, status, latency = self.tree.item(host, "values")
+            icons = self.flags.countries.get(host, ())
+            self.detail_label.configure(image=icons[0] if icons else "")
+            location = location.strip()
             dns, _, peer, _ = self.tree.item(host + ":dns", "values")
             quality = QUALITY[quality_for(self.results.get(host))][1]
             route = self.scan.route(host, self.results.get(host, Result("")))

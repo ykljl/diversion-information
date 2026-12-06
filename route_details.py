@@ -127,10 +127,10 @@ def node_echoes(config: str, core: Path | None, nodes: set[str]) -> dict[str, tu
         return {}
 
 
-def locate(address: str) -> str:
-    """从公网 IP 数据库查询城市和运营商，失败返回空字符串。"""
+def locate(address: str) -> tuple[str, str]:
+    """从公网 IP 数据库查询归属地文字及国家代码，失败返回两个空值。"""
     if not clean_ip(address, public=True):
-        return ""
+        return "", ""
     url = f"https://ipwho.is/{address}?fields=success,country,country_code,region,city,connection.isp"
     try:
         result = subprocess.run([str(SYSTEM / "curl.exe"), "-q", "--silent", "--proto", "=https",
@@ -138,9 +138,13 @@ def locate(address: str) -> str:
                                 capture_output=True, timeout=7, check=True, creationflags=HIDDEN)
         data = json.loads(result.stdout)
         if not data.get("success"):
-            return ""
-        values = [REGIONS.get(data.get("country_code"), data.get("country")), data.get("region"),
+            return "", ""
+        code = str(data.get("country_code", "")).upper()
+        if not (len(code) == 2 and code.isascii() and code.isalpha()):
+            code = ""
+        values = [REGIONS.get(code, data.get("country")), data.get("region"),
                   data.get("city"), data.get("connection", {}).get("isp")]
-        return " · ".join(dict.fromkeys(LOCAL_NAMES.get(value, value[:90]) for value in values if isinstance(value, str) and value.isprintable()))
+        label = " · ".join(dict.fromkeys(LOCAL_NAMES.get(value, value[:90]) for value in values if isinstance(value, str) and value.isprintable()))
+        return label, code
     except (OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError):
-        return ""
+        return "", ""

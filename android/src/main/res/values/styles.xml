@@ -1,0 +1,12 @@
+<resources>
+    <string name="app_name">网络分流测试</string>
+    <style name="AppTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#176866</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:statusBarColor">#EDF3F7</item>
+        <item name="android:navigationBarColor">#EDF3F7</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:windowBackground">#EDF3F7</item>
+    </style>
+</resources>

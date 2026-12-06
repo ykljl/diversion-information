@@ -1,0 +1,5 @@
+__pycache__/
+构建/
+发布/
+android/.gradle/
+android/build/

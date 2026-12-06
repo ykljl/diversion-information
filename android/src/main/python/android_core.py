@@ -1,0 +1,47 @@
+"""安卓检测规则：复用站点清单，校验公网回显并判定连通质量。"""
+
+# Python 标准库：asdict 将站点对象转为字典，ip_address 校验返回的地址。
+from dataclasses import asdict
+from ipaddress import ip_address
+# Python 标准库：以 JSON 在安卓界面和 Python 检测代码间传递数据。
+import json
+# 项目共用模块：Windows 与 Android 使用相同的检测域名和回显方式。
+from sites import SITES, Site
+
+
+def site_list() -> str:
+    """按国内、国外子分类返回包含完整 HTTPS 地址的站点清单。"""
+    groups = ("国内", "谷歌", "人工智能", "开发", "国际")
+    return json.dumps([asdict(site) | {"url": site.url} for group in groups
+                       for site in SITES if site.group == group], ensure_ascii=False)
+
+
+def public_ip(value: str) -> str:
+    """规范化可用于归属地查询的公网 IP；异常、内网、组播地址返回空值。"""
+    try:
+        address = ip_address(value.strip())
+    except ValueError:
+        return ""
+    if address.is_global and not address.is_multicast and "%" not in value:
+        return str(address)
+    return ""
+
+
+def probe_result(host: str, echo: str, status: int, ms: int, value: str) -> str:
+    """通过响应状态、耗时和受信站点回显字段生成一条检测结果。"""
+    code = int(status)
+    elapsed = int(ms)
+    address, region = "", ""
+    if echo == "trace" and code == 200:
+        fields = dict(line.split("=", 1) for line in value.splitlines() if "=" in line)
+        if fields.get("h") == host and fields.get("colo"):
+            address = public_ip(fields.get("ip", ""))
+            country = fields.get("loc", "")
+            if address and len(country) == 2 and country.isascii() and country.isalpha():
+                region = country
+    elif echo and echo != "trace" and code >= 200:
+        address = public_ip(value)
+    quality = "red" if code <= 0 or code >= 500 or elapsed >= 3500 else (
+        "yellow" if code >= 400 or elapsed >= 1500 else "green"
+    )
+    return json.dumps({"address": address, "region": region, "quality": quality})

@@ -8,8 +8,8 @@
 
 | 平台 | 安装包 | 使用方式 |
 | --- | --- | --- |
-| Windows 10／11，64 位 x64 | [下载 EXE](https://github.com/ykljl/diversion-information/releases/download/v1.1.8/Diversion-Information-Windows-x64-v1.1.8.exe) | 双击运行，无需预装 Python |
-| Android 7.0 或以上，ARM64／x86_64 | [下载 APK](https://github.com/ykljl/diversion-information/releases/download/v1.1.8/Diversion-Information-Android-v1.1.8.apk) | 传到手机，打开 APK 安装后启动 |
+| Windows 10／11，64 位 x64 | [下载 EXE](https://github.com/ykljl/diversion-information/releases/download/v1.1.3/Diversion-Information-Windows-x64-v1.1.3.exe) | 双击运行，无需预装 Python |
+| Android 7.0 或以上，ARM64／x86_64 | [下载 APK](https://github.com/ykljl/diversion-information/releases/download/v1.1.3/Diversion-Information-Android-v1.1.3.apk) | 传到手机，打开 APK 安装后启动 |
 | 文件完整性 | [SHA-256 校验值](https://github.com/ykljl/diversion-information/releases/latest/download/SHA256.txt) | 核对下载文件的摘要 |
 
 两端都无需登录。安卓安装时，请按系统提示允许当前文件管理器安装此应用。Windows 版未使用 Windows 代码签名证书，由系统策略决定是否显示提示。
@@ -50,4 +50,4 @@ DNS 的实际上游取决于系统、代理内核、缓存和远端节点。Wind
 - [中文知识文档，从单站检测开始](知识文档.md)
 - [问题反馈](https://github.com/ykljl/diversion-information/issues)
 
-[更新日志](CHANGELOG.md) · [v1.1.8 发布说明](发行说明-v1.1.8.md)
+[更新日志](CHANGELOG.md) · [v1.1.3 发布说明](发行说明-v1.1.3.md)

@@ -4,11 +4,14 @@ $root = $PSScriptRoot
 $cache = Join-Path $root '构建'
 # 两个平台共享 Android 构建配置中的发行版本，安装包按版本保存。
 $config = Get-Content -LiteralPath (Join-Path $root 'android/build.gradle') -Raw
-if ($config -notmatch "(?m)^\s*versionName\s+'(\d+\.\d+\.\d+)'\s*$") {
+if ($config -notmatch "(?m)^\s*versionName\s+'(\d+\.\d+\.\d+(?:-beta\.\d+)?)'\s*$") {
     throw '未找到有效的发行版本。请检查 android/build.gradle 的 versionName。'
 }
 $version = 'v' + $Matches[1]
-$out = Join-Path (Join-Path $root '发布') $version
+# 内测包由 -beta.N 后缀识别，写入独立目录。
+$releaseRoot = Join-Path $root '发布'
+if ($version -like '*-beta.*') { $releaseRoot = Join-Path $releaseRoot '内测' }
+$out = Join-Path $releaseRoot $version
 $venv = Join-Path $cache 'windows-venv'
 New-Item -ItemType Directory -Force -Path $cache,$out | Out-Null
 $env:PIP_CACHE_DIR = Join-Path $cache 'pip-cache'

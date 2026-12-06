@@ -2,7 +2,13 @@
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 $tools = Join-Path $root '构建'
-$release = Join-Path $root '发布'
+# 两个平台共享 Android 构建配置中的发行版本，安装包按版本保存。
+$config = Get-Content -LiteralPath (Join-Path $root 'android/build.gradle') -Raw
+if ($config -notmatch "(?m)^\s*versionName\s+'(\d+\.\d+\.\d+)'\s*$") {
+    throw '未找到有效的发行版本。请检查 android/build.gradle 的 versionName。'
+}
+$version = 'v' + $Matches[1]
+$release = Join-Path (Join-Path $root '发布') $version
 $env:JAVA_HOME = (Get-ChildItem -LiteralPath (Join-Path $tools 'jdk') -Directory | Select-Object -First 1).FullName
 $env:GRADLE_USER_HOME = Join-Path $tools 'gradle-cache'
 $env:ANDROID_HOME = Join-Path $tools 'android-sdk'
@@ -39,7 +45,7 @@ try {
             Select-Object -First 1).FullName
     }
     if (!$apk) { throw '找不到已签名的安卓安装包。' }
-    $output = Join-Path $release 'Diversion-Information-Android.apk'
+    $output = Join-Path $release "Diversion-Information-Android-$version.apk"
     $signTool = Join-Path $env:ANDROID_HOME 'build-tools\35.0.0\apksigner.bat'
     & $signTool verify --verbose $apk
     if ($LASTEXITCODE -ne 0) { throw '安卓签名验证失败。' }

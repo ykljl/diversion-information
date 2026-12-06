@@ -1,6 +1,7 @@
 package cn.local.routetest;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
@@ -9,6 +10,7 @@ import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
+import android.text.TextUtils;
 import android.text.style.ImageSpan;
 import android.os.Bundle;
 import android.view.Gravity;
@@ -29,7 +31,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Locale;
@@ -54,6 +55,7 @@ public final class MainActivity extends Activity {
     private NetworkProbe.NetworkInfo info;
     private TextView status;
     private TextView summary;
+    private ScrollView page;
     private Button scan;
     private Spinner filter;
     private LinearLayout list;
@@ -82,24 +84,40 @@ public final class MainActivity extends Activity {
 
     /** 创建原生控件，使用 dp 适配手机尺寸与字体缩放。 */
     private void buildUi() {
+        // 所有内容都能垂直滚动，横屏或大字体下也留得出空间给网站列表。
+        page = new ScrollView(this);
+        page.setFillViewport(true);
+        page.setBackgroundColor(BACKGROUND);
+        setContentView(page);
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(BACKGROUND);
-        root.setPadding(dp(15), dp(10), dp(15), dp(8));
-        setContentView(root);
+        root.setPadding(dp(12), dp(8), dp(12), dp(12));
+        page.addView(root, new ScrollView.LayoutParams(-1, -2));
 
         TextView title = text("网络分流测试", 25, NAVY);
         title.setTypeface(null, Typeface.BOLD);
         root.addView(title);
-        summary = text("", 13, MUTED);
-        summary.setPadding(0, dp(5), 0, dp(6));
+        summary = text("网络详情  ›", 13, TEAL);
+        summary.setId(R.id.network_summary);
+        summary.setSingleLine(true);
+        summary.setEllipsize(TextUtils.TruncateAt.END);
+        summary.setGravity(Gravity.CENTER_VERTICAL);
+        summary.setMinHeight(dp(48));
+        summary.setOnClickListener(view -> showNetworkDetails());
         root.addView(summary);
 
         LinearLayout controls = new LinearLayout(this);
         controls.setGravity(Gravity.CENTER_VERTICAL);
         root.addView(controls);
         filter = new Spinner(this);
-        ArrayAdapter<String> adapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, FILTERS);
+        ArrayAdapter<String> adapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, FILTERS) {
+            @Override public View getView(int position, View convertView, android.view.ViewGroup parent) {
+                TextView item = (TextView) super.getView(position, convertView, parent);
+                item.setSingleLine(true);
+                item.setEllipsize(TextUtils.TruncateAt.END);
+                return item;
+            }
+        };
         adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
         filter.setAdapter(adapter);
         filter.setContentDescription("网站分类");
@@ -112,7 +130,7 @@ public final class MainActivity extends Activity {
 
         status = text("选择分类后开始检测。", 13, MUTED);
         root.addView(status);
-        TextView legend = text("● 绿：正常　● 黄：较慢或受限　● 红：异常\n点网站可查看 DNS 与检测详情。", 12, MUTED);
+        TextView legend = text("● 绿：正常　● 黄：较慢或受限　● 红：异常\n点网站查看完整 IP、归属地和 DNS。", 12, MUTED);
         var colorized = new android.text.SpannableString(legend.getText());
         int[] dotColors = {0xff168346, 0xffba7900, 0xffc52f38};
         int from = 0;
@@ -125,14 +143,21 @@ public final class MainActivity extends Activity {
         legend.setPadding(0, dp(3), 0, dp(7));
         root.addView(legend);
 
-        ScrollView scroll = new ScrollView(this);
-        root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
         list = new LinearLayout(this);
         list.setOrientation(LinearLayout.VERTICAL);
-        scroll.addView(list, new ScrollView.LayoutParams(-1, -2));
+        root.addView(list, new LinearLayout.LayoutParams(-1, -2));
+        // 窗口旋转或尺寸变化后更新列表中可显示的字段，不丢失正在进行的检测。
+        page.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+            if (right - left != oldRight - oldLeft) {
+                rows.values().forEach(Row::adaptAddress);
+            }
+        });
         filter.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override public void onItemSelected(AdapterView<?> parent, View row, int position, long id) {
-                if (network != null) populate();
+                if (network != null) {
+                    populate();
+                    page.scrollTo(0, 0);
+                }
             }
             @Override public void onNothingSelected(AdapterView<?> parent) {}
         });
@@ -206,29 +231,67 @@ public final class MainActivity extends Activity {
         });
     }
 
-    /** 汇总当前网络接口地址和本轮由目标网站回显的公网出口。 */
+    /** 汇总本轮回显出口，同一个公网 IP 只列一次。 */
+    private LinkedHashMap<String, NetworkProbe.Result> detectedExits() {
+        LinkedHashMap<String, NetworkProbe.Result> exits = new LinkedHashMap<>();
+        for (NetworkProbe.Result result : results.values()) {
+            if (!result.ip().isEmpty()) {
+                NetworkProbe.Result previous = exits.get(result.ip());
+                if (previous == null || (previous.location().isEmpty() && !result.location().isEmpty())) {
+                    exits.put(result.ip(), result);
+                }
+            }
+        }
+        return exits;
+    }
+
+    /** 首页只显示数量，完整地址集中在可滚动的网络详情里。 */
     private void updateSummary() {
+        summary.setText("网络详情  ·  回显出口 " + detectedExits().size() + " 个  ›");
+    }
+
+    /** 展示系统网络和完整回显出口。此文本可长按选择复制。 */
+    private void showNetworkDetails() {
         if (info == null) return;
-        LinkedHashSet<String> exits = new LinkedHashSet<>();
-        results.values().forEach(result -> {
-            if (!result.ip().isEmpty()) exits.add(result.ip());
-        });
-        summary.setText("本机网络地址  " + info.local() + "\n回显出口  "
-                + (exits.isEmpty() ? "暂无" : android.text.TextUtils.join("、", exits)));
+        SpannableStringBuilder message = new SpannableStringBuilder()
+                .append("本机网络地址\n").append(info.local())
+                .append("\n\n系统 DNS 配置\n").append(info.dns())
+                .append("\n\n回显公网出口\n");
+        var exits = detectedExits();
+        if (exits.isEmpty()) message.append("本轮暂无站点回显。");
+        for (NetworkProbe.Result result : exits.values()) {
+            appendFlag(message, result.country());
+            message.append(result.ip());
+            if (!result.location().isEmpty()) message.append("\n").append(result.location());
+            message.append("\n\n");
+        }
+        TextView details = text("", 15, NAVY);
+        details.setId(R.id.network_details);
+        details.setText(message);
+        details.setTextIsSelectable(true);
+        details.setPadding(dp(24), dp(10), dp(24), dp(10));
+        ScrollView content = new ScrollView(this);
+        content.addView(details, new ScrollView.LayoutParams(-1, -2));
+        new AlertDialog.Builder(this).setTitle("网络详情").setView(content)
+                .setPositiveButton("关闭", null).show();
     }
 
     /** 站点卡片。用户手动展开时显示 DNS 配置及证据说明。 */
     private final class Row {
         private final NetworkProbe.Target site;
         private final View dot;
+        private final LinearLayout line;
         private final TextView heading;
+        private final TextView address;
+        private final TextView timing;
         private final TextView details;
+        private String shownIp = "";
 
         Row(NetworkProbe.Target site) {
             this.site = site;
             LinearLayout card = new LinearLayout(MainActivity.this);
             card.setOrientation(LinearLayout.VERTICAL);
-            card.setPadding(dp(11), dp(8), dp(11), dp(8));
+            card.setPadding(dp(10), 0, dp(10), 0);
             GradientDrawable background = new GradientDrawable();
             background.setColor(Color.WHITE);
             background.setCornerRadius(dp(9));
@@ -237,19 +300,34 @@ public final class MainActivity extends Activity {
             params.bottomMargin = dp(5);
             list.addView(card, params);
 
-            LinearLayout line = new LinearLayout(MainActivity.this);
+            line = new LinearLayout(MainActivity.this);
+            line.setId(R.id.site_row);
             line.setGravity(Gravity.CENTER_VERTICAL);
+            line.setMinimumHeight(dp(48));
             card.addView(line, new LinearLayout.LayoutParams(-1, -2));
             dot = new View(MainActivity.this);
             var dotParams = new LinearLayout.LayoutParams(dp(9), dp(9));
             dotParams.rightMargin = dp(9);
             line.addView(dot, dotParams);
-            heading = text("", 14, NAVY);
+            heading = singleLine("", 14, NAVY);
+            heading.setId(R.id.site_name);
             line.addView(heading, new LinearLayout.LayoutParams(0, -2, 1));
-            TextView open = text("⌄", 16, TEAL);
+            address = singleLine("", 12, MUTED);
+            address.setId(R.id.site_address);
+            address.setMaxWidth(dp(112));
+            address.setPadding(dp(4), 0, dp(4), 0);
+            line.addView(address);
+            timing = singleLine("", 12, MUTED);
+            timing.setId(R.id.site_timing);
+            timing.setPadding(dp(4), 0, dp(6), 0);
+            line.addView(timing);
+            TextView open = singleLine("⌄", 16, TEAL);
+            open.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
             line.addView(open);
             details = text("", 13, MUTED);
-            details.setPadding(dp(18), dp(7), 0, dp(2));
+            details.setId(R.id.site_details);
+            details.setTextIsSelectable(true);
+            details.setPadding(dp(18), 0, 0, dp(10));
             details.setVisibility(View.GONE);
             card.addView(details);
             line.setFocusable(true);
@@ -274,22 +352,33 @@ public final class MainActivity extends Activity {
             bg.setColor(color);
             dot.setBackground(bg);
             String shortStatus = result == null ? "待检测" : result.millis() >= 0
-                    ? result.millis() + " 毫秒" : result.status();
-            String ip = result == null || result.ip().isEmpty() ? "" : " · " + result.ip();
-            SpannableStringBuilder title = new SpannableStringBuilder(site.name());
-            if (result != null && !ip.isEmpty()) {
-                title.append("  ");
-                appendFlag(title, result.country());
+                    ? result.millis() + " 毫秒" : result.status().contains("超时") ? "超时" : "失败";
+            shownIp = result == null ? "" : result.ip();
+            SpannableStringBuilder title = new SpannableStringBuilder();
+            if (result != null) appendFlag(title, result.country());
+            heading.setText(title.append(site.name()));
+            timing.setText(shortStatus);
+            adaptAddress();
+            String egress = result == null ? "待检测" : shownIp.isEmpty() ? "本轮无站点回显" : shownIp;
+            SpannableStringBuilder expanded = new SpannableStringBuilder(site.host() + "\n出口 IP  " + egress);
+            if (result != null && !result.location().isEmpty()) {
+                expanded.append("\n归属地  ");
+                appendFlag(expanded, result.country());
+                expanded.append(result.location());
             }
-            heading.setText(title.append(ip).append("  ·  ").append(shortStatus));
-            String egress = result == null ? "待检测" : result.ip().isEmpty()
-                    ? "本轮无站点回显" : result.ip() + (result.location().isEmpty() ? "" : " · " + result.location());
-            SpannableStringBuilder expanded = new SpannableStringBuilder(site.host() + "\n出口  ");
-            if (result != null) appendFlag(expanded, result.country());
-            details.setText(expanded.append(egress).append(
-                    (result == null ? "" : "\n状态  " + result.status())
+            details.setText(expanded.append((result == null ? "" : "\n状态  " + result.status())
                     + "\n系统 DNS 配置  " + (info == null ? "尚未读取" : info.dns())
                     + "\n该域名的实际 DNS 上游未观测。"));
+        }
+
+        /** 空间宽裕时显示 IPv4 或 IPv6 标识，完整地址始终可在详情复制。 */
+        void adaptAddress() {
+            int width = page.getWidth() > 0 ? page.getWidth()
+                    : dp(getResources().getConfiguration().screenWidthDp);
+            boolean hasSpace = width >= dp(380)
+                    && getResources().getConfiguration().fontScale <= 1.2f;
+            address.setText(shownIp.contains(":") ? "IPv6" : shownIp);
+            address.setVisibility(hasSpace && !shownIp.isEmpty() ? View.VISIBLE : View.GONE);
         }
     }
 
@@ -325,6 +414,14 @@ public final class MainActivity extends Activity {
         result.setTextSize(sp);
         result.setTextColor(color);
         return result;
+    }
+
+    /** 列表列始终只占一行，让放大的字体保持可读，同时避免挤出耗时。 */
+    private TextView singleLine(String title, int sp, int color) {
+        TextView label = text(title, sp, color);
+        label.setSingleLine(true);
+        label.setEllipsize(TextUtils.TruncateAt.END);
+        return label;
     }
 
     /** 加入地区或国外子分类标题。 */
